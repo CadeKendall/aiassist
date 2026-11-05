@@ -1,0 +1,93 @@
+const ESTIMATED_CHARS_PER_SECOND = 15;
+const START_TIMEOUT_MS = 1500;
+
+export const estimateSpeechMs = (text: string) => Math.max(1200, (text.length / ESTIMATED_CHARS_PER_SECOND) * 1000);
+
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+export type SpeechMode = 'voice' | 'timed';
+
+/** Windows voices load late, so give them a moment before deciding there are none. */
+async function loadVoices(): Promise<SpeechSynthesisVoice[]> {
+  const voices = speechSynthesis.getVoices();
+  if (voices.length) return voices;
+  await Promise.race([new Promise(resolve => speechSynthesis.addEventListener('voiceschanged', resolve, { once: true })), wait(1000)]);
+  return speechSynthesis.getVoices();
+}
+
+/**
+ * Speaks a line. `onStart` fires when the audio begins, which is what lets the
+ * drawing follow the speech. Falls back to a silent timed line, so a missing or
+ * stuck voice can never hang a lesson.
+ */
+export class Narrator {
+  private voice?: SpeechSynthesisVoice;
+  private ready?: Promise<void>;
+
+  constructor(private readonly muted: boolean) {}
+
+  voiceName(): string {
+    return this.voice?.name ?? 'none';
+  }
+
+  private prepare(): Promise<void> {
+    this.ready ??= (async () => {
+      if (this.muted) return;
+      const voices = await loadVoices();
+      this.voice = voices.find(v => v.lang.startsWith('en') && /natural/i.test(v.name)) ?? voices.find(v => v.lang.startsWith('en')) ?? voices[0];
+    })();
+    return this.ready;
+  }
+
+  async speak(text: string, onStart: () => void): Promise<SpeechMode> {
+    await this.prepare();
+    if (this.voice && (await this.speakAloud(text, onStart))) return 'voice';
+    return this.speakSilently(text, onStart);
+  }
+
+  stop(): void {
+    speechSynthesis.cancel();
+  }
+
+  private async speakSilently(text: string, onStart: () => void): Promise<SpeechMode> {
+    onStart();
+    await wait(estimateSpeechMs(text));
+    return 'timed';
+  }
+
+  /** Resolves true once the line has been spoken, false if it never started. */
+  private speakAloud(text: string, onStart: () => void): Promise<boolean> {
+    return new Promise(resolve => {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.voice = this.voice!;
+      let started = false;
+      let settled = false;
+      let endGuard: ReturnType<typeof setTimeout> | undefined;
+
+      const settle = (result: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(startGuard);
+        clearTimeout(endGuard);
+        resolve(result);
+      };
+
+      utterance.onstart = () => {
+        started = true;
+        clearTimeout(startGuard);
+        onStart();
+        // Some voices never report the end of a line.
+        endGuard = setTimeout(() => settle(true), estimateSpeechMs(text) * 2 + 3000);
+      };
+      utterance.onend = () => settle(started);
+      utterance.onerror = () => settle(started);
+
+      const startGuard = setTimeout(() => {
+        speechSynthesis.cancel();
+        settle(false);
+      }, START_TIMEOUT_MS);
+
+      speechSynthesis.speak(utterance);
+    });
+  }
+}

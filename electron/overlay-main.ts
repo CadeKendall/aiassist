@@ -1,0 +1,569 @@
+﻿import { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, screen, session, Tray, type IpcMainEvent } from 'electron';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { demoLesson } from '../shared/demo-lesson';
+import { validateOverlayLesson, type OverlayLesson } from '../shared/lesson';
+import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/region';
+import { HoldDetector } from './hold-detector';
+import { LessonAssistant, type AssistantResult } from './lesson-assistant';
+
+const ASK_SHORTCUT = 'CommandOrControl+Alt+A';
+const REPLAY_SHORTCUT = 'CommandOrControl+Alt+R';
+const STOP_SHORTCUT = 'CommandOrControl+Alt+X';
+const QUIT_SHORTCUT = 'CommandOrControl+Alt+Q';
+
+const ASK_WIDTH = 640;
+const ASK_HEIGHT = 64;
+const ASK_BOTTOM_GAP = 110;
+
+const WELCOME_MS = 5000;
+const STATUS_MS = 7000;
+const SLOW_ANSWER_MS = 20_000;
+
+/** Enough detail to read text, without sending a huge picture. */
+const MAX_IMAGE_SIDE = 1568;
+const IMAGE_QUALITY = 85;
+const CIRCLE_PLACEHOLDER = 'What do you want to know about this?';
+const CIRCLE_QUESTION = 'Explain what I circled.';
+
+// Testing switches. Normal use sets none of these.
+const SHOW_IN_CAPTURE = process.env.OVERLAY_SHOW_IN_CAPTURE === '1';
+const MUTED = process.env.OVERLAY_MUTED === '1';
+const LOG_REPORTS = process.env.OVERLAY_LOG === '1';
+const PLAY_DEMO_ON_START = process.env.OVERLAY_DEMO === '1';
+const QUESTION_ON_START = process.env.OVERLAY_QUESTION;
+const SAVE_CIRCLE_TO = process.env.OVERLAY_SAVE_CIRCLE;
+const EXIT_AFTER_MS = Number(process.env.OVERLAY_EXIT_AFTER_MS) || 0;
+
+let overlay: BrowserWindow | undefined;
+let askWindow: BrowserWindow | undefined;
+let drawWindow: BrowserWindow | undefined;
+/** Armed while the keys are held, drawing while the mouse is down, then capturing. */
+let circleState: 'idle' | 'armed' | 'drawing' | 'capturing' = 'idle';
+let circleDisplay: Electron.Display | undefined;
+/** The picture waiting for you to type your request. */
+let pendingImage: string | undefined;
+let holdDetector: HoldDetector | undefined;
+let stopHook: (() => void) | undefined;
+let tray: Tray | undefined;
+let assistant: LessonAssistant | undefined;
+let rendererReady = false;
+let lastLesson: OverlayLesson = demoLesson;
+let lessonPlaying = false;
+let statusShowing = false;
+let statusTimer: ReturnType<typeof setTimeout> | undefined;
+let slowTimer: ReturnType<typeof setTimeout> | undefined;
+let questionStartedAt = 0;
+let askShortcutTaken = false;
+
+// Speech with no click or key press in the page would otherwise be blocked.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.setPath('userData', path.join(app.getPath('appData'), 'aiassist-overlay'));
+
+const log = (message: string) => {
+  if (LOG_REPORTS) console.log(`[overlay ${new Date().toISOString().slice(11, 23)}] ${message}`);
+};
+
+/** The work area, not the full display, so the taskbar stays visible and usable. */
+const overlayBounds = () => screen.getPrimaryDisplay().workArea;
+
+function askBounds() {
+  const area = overlayBounds();
+  return {
+    x: Math.round(area.x + (area.width - ASK_WIDTH) / 2),
+    y: area.y + area.height - ASK_HEIGHT - ASK_BOTTOM_GAP,
+    width: ASK_WIDTH,
+    height: ASK_HEIGHT,
+  };
+}
+
+/**
+ * Keeps the overlay out of screenshots, including our own screen awareness later.
+ * Click-through makes the window layered, and a layered window silently rejects
+ * capture exclusion until its opacity has been set. isContentProtected() still
+ * reports true when that happens, so check with scripts/check-overlay.ps1 instead.
+ */
+function applyCapturePolicy(window: BrowserWindow): void {
+  window.setOpacity(1);
+  window.setContentProtection(!SHOW_IN_CAPTURE);
+}
+
+const lockDown = (window: BrowserWindow) => {
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+};
+
+function createOverlay(): BrowserWindow {
+  const window = new BrowserWindow({
+    ...overlayBounds(),
+    show: false,
+    // Adds WS_EX_TOOLWINDOW, which keeps it out of Alt+Tab.
+    type: 'toolbar',
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    thickFrame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    title: 'AI Assist overlay',
+    webPreferences: {
+      preload: path.join(__dirname, 'overlay-preload.cjs'),
+      additionalArguments: MUTED ? ['--overlay-muted'] : [],
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  window.setAlwaysOnTop(true, 'screen-saver');
+  // Every click and scroll goes to whatever is underneath.
+  window.setIgnoreMouseEvents(true);
+  applyCapturePolicy(window);
+  lockDown(window);
+  return window;
+}
+
+/** The one part you interact with, so it is its own small window that can take focus. */
+function createAskWindow(): BrowserWindow {
+  const window = new BrowserWindow({
+    ...askBounds(),
+    show: false,
+    type: 'toolbar',
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    thickFrame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    title: 'AI Assist ask',
+    webPreferences: {
+      preload: path.join(__dirname, 'ask-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  // One level above the overlay.
+  window.setAlwaysOnTop(true, 'screen-saver', 1);
+  applyCapturePolicy(window);
+  lockDown(window);
+  // Focus has already gone where you clicked, so this must not go through closeAsk, which
+  // would hand focus to the next window instead.
+  window.on('blur', () => {
+    window.hide();
+    dismissAsk();
+  });
+  return window;
+}
+
+/** Covers the display while circling. It catches the mouse but never takes keyboard focus. */
+function createDrawWindow(): BrowserWindow {
+  const window = new BrowserWindow({
+    ...screen.getPrimaryDisplay().bounds,
+    show: false,
+    type: 'toolbar',
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    thickFrame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    title: 'AI Assist circle',
+    webPreferences: {
+      preload: path.join(__dirname, 'draw-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  window.setAlwaysOnTop(true, 'screen-saver');
+  applyCapturePolicy(window);
+  lockDown(window);
+  return window;
+}
+
+function beginCircle(): void {
+  if (!drawWindow || circleState !== 'idle') return;
+  dismissAsk();
+  clearHighlight();
+  circleDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  drawWindow.setBounds(circleDisplay.bounds);
+  drawWindow.setIgnoreMouseEvents(false);
+  // Changing mouse handling can drop capture exclusion, so this comes after it.
+  applyCapturePolicy(drawWindow);
+  drawWindow.webContents.send('draw:begin');
+  drawWindow.showInactive();
+  // Showing alone leaves it behind any other always-on-top window.
+  drawWindow.moveTop();
+  circleState = 'armed';
+  log('circle: armed');
+}
+
+function cancelCircle(): void {
+  if (circleState === 'idle') return;
+  circleState = 'idle';
+  clearHighlight();
+  log('circle: cancelled');
+}
+
+/** The ink stays up while you type and while Codex thinks, without blocking clicks. */
+function clearHighlight(): void {
+  if (!drawWindow?.isVisible()) return;
+  drawWindow.webContents.send('draw:clear');
+  drawWindow.hide();
+}
+
+/** For when an answer arrives: a newer circle you are still working on stays. */
+function clearAnsweredHighlight(): void {
+  if (circleState === 'idle' && !pendingImage) clearHighlight();
+}
+
+/** Photographs the screen and returns only the circled part. Our own windows stay out of it. */
+async function captureCircle(display: Electron.Display, bounds: Rect): Promise<string> {
+  const scale = display.scaleFactor;
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) },
+  });
+  const source = sources.find(entry => entry.display_id === String(display.id)) ?? sources[0];
+  if (!source) throw new Error('Could not capture the screen.');
+  let image = source.thumbnail.crop(cropRect(bounds, display.size, source.thumbnail.getSize().width / display.size.width));
+  const { width, height } = image.getSize();
+  const longest = Math.max(width, height);
+  if (longest > MAX_IMAGE_SIDE) {
+    image = image.resize({ width: Math.round((width * MAX_IMAGE_SIDE) / longest), height: Math.round((height * MAX_IMAGE_SIDE) / longest), quality: 'best' });
+  }
+  const jpeg = image.toJPEG(IMAGE_QUALITY);
+  if (SAVE_CIRCLE_TO) await writeFile(SAVE_CIRCLE_TO, jpeg);
+  log(`circle: captured ${image.getSize().width}x${image.getSize().height}, ${jpeg.length} bytes`);
+  return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+}
+
+async function finishCircle(bounds: Rect): Promise<void> {
+  const display = circleDisplay;
+  if (circleState !== 'drawing' || !display || !drawWindow) return;
+  if (!isCircle(bounds)) return cancelCircle();
+  circleState = 'capturing';
+  drawWindow.setIgnoreMouseEvents(true);
+  applyCapturePolicy(drawWindow);
+  let image: string;
+  try {
+    image = await captureCircle(display, bounds);
+  } catch (error) {
+    cancelCircle();
+    setStatus(error instanceof Error ? error.message : String(error), STATUS_MS);
+    return;
+  }
+  // Esc may have cancelled during the capture.
+  if ((circleState as string) !== 'capturing') return;
+  circleState = 'idle';
+  pendingImage = image;
+  openAsk({ x: display.bounds.x + bounds.x, y: display.bounds.y + bounds.y, width: bounds.width, height: bounds.height });
+}
+
+/** Hooks the keyboard to notice a held key, which Electron's shortcuts cannot report. */
+async function startCircleKeys(): Promise<boolean> {
+  try {
+    const { uIOhook, UiohookKey } = await import('uiohook-napi');
+    const detector = new HoldDetector({
+      onHold: beginCircle,
+      // Once the mouse is down the stroke carries on, so you can let go of the keys early.
+      onRelease: () => {
+        if (circleState === 'armed') cancelCircle();
+      },
+    });
+    holdDetector = detector;
+    // Only the left keys: AltGr, used for typing on many keyboards, reports as Ctrl plus right Alt.
+    const classify = (keycode: number) => (keycode === UiohookKey.Ctrl ? 'ctrl' : keycode === UiohookKey.Alt ? 'alt' : 'other');
+    uIOhook.on('keydown', event => {
+      if (event.keycode === UiohookKey.Escape) cancelCircle();
+      detector.keyDown(classify(event.keycode));
+    });
+    uIOhook.on('keyup', event => detector.keyUp(classify(event.keycode)));
+    uIOhook.start();
+    stopHook = () => uIOhook.stop();
+    return true;
+  } catch (error) {
+    console.error('Could not start the keyboard hook:', error);
+    return false;
+  }
+}
+
+function showOverlay(): void {
+  if (!overlay || overlay.isDestroyed()) return;
+  overlay.setBounds(overlayBounds());
+  applyCapturePolicy(overlay);
+  overlay.showInactive();
+  overlay.moveTop();
+}
+
+function hideOverlayIfIdle(): void {
+  if (!lessonPlaying && !statusShowing) overlay?.hide();
+}
+
+function setStatus(text: string | null, hideAfterMs?: number): void {
+  clearTimeout(statusTimer);
+  statusShowing = text !== null;
+  if (text !== null) showOverlay();
+  overlay?.webContents.send('overlay:status', text);
+  if (text === null) hideOverlayIfIdle();
+  else if (hideAfterMs) statusTimer = setTimeout(() => setStatus(null), hideAfterMs);
+}
+
+function play(lesson: OverlayLesson): void {
+  if (!rendererReady) return;
+  lastLesson = lesson;
+  clearTimeout(statusTimer);
+  statusShowing = false;
+  lessonPlaying = true;
+  showOverlay();
+  overlay?.webContents.send('overlay:play', lesson);
+}
+
+function stopLesson(): void {
+  if (!lessonPlaying) return;
+  lessonPlaying = false;
+  overlay?.webContents.send('overlay:stop');
+  hideOverlayIfIdle();
+}
+
+/** Ends whatever is on screen, and any question still being answered. */
+function stopEverything(): void {
+  void assistant?.cancel();
+  clearTimeout(slowTimer);
+  setStatus(null);
+  stopLesson();
+  cancelCircle();
+  dismissAsk();
+  clearHighlight();
+}
+
+function openAsk(circle?: Rect): void {
+  if (!askWindow || askWindow.isDestroyed()) return;
+  if (askWindow.isVisible()) return dismissAsk();
+  applyCapturePolicy(askWindow);
+  const box = { width: ASK_WIDTH, height: ASK_HEIGHT };
+  const bounds = circle ? { ...box, ...promptBoxPosition(circle, screen.getDisplayMatching(circle).workArea, box) } : askBounds();
+  askWindow.setBounds(bounds);
+  askWindow.show();
+  askWindow.moveTop();
+  askWindow.focus();
+  askWindow.webContents.send('ask:open', { placeholder: circle ? CIRCLE_PLACEHOLDER : 'Ask anything', allowEmpty: Boolean(circle) });
+  log(`ask opened; focused=${askWindow.isFocused()} circle=${Boolean(circle)}`);
+}
+
+/** Closes the box without asking, dropping any circled area with it. */
+function dismissAsk(): void {
+  closeAsk();
+  if (!pendingImage) return;
+  pendingImage = undefined;
+  clearHighlight();
+  log('circle: dropped');
+}
+
+function closeAsk(): void {
+  if (!askWindow?.isVisible()) return;
+  // Hiding alone leaves the hidden window active, and your next keystrokes go nowhere.
+  // Minimizing makes Windows activate the app you were in. A minimized window still sits
+  // on the desktop as a stub and hide() ignores it, so un-minimize it, unseen and without
+  // taking focus back, before hiding it.
+  askWindow.setOpacity(0);
+  askWindow.minimize();
+  askWindow.showInactive();
+  askWindow.hide();
+}
+
+function finishQuestion(result: AssistantResult): void {
+  clearTimeout(slowTimer);
+  clearAnsweredHighlight();
+  log(`question finished after ${Date.now() - questionStartedAt} ms: ${JSON.stringify(result)}`);
+  // The caption area belongs to the lesson while one is playing.
+  if (lessonPlaying) return;
+  switch (result.outcome) {
+    case 'lesson':
+      break;
+    case 'cancelled':
+      setStatus(null);
+      break;
+    case 'text':
+      setStatus(result.text.slice(0, 400), STATUS_MS);
+      break;
+    case 'error':
+      setStatus(result.message.slice(0, 400), STATUS_MS);
+      break;
+  }
+}
+
+async function submitQuestion(typed: string): Promise<void> {
+  if (!assistant) return;
+  // Taken first: closing the box counts as dismissing it, which would throw the picture away.
+  const image = pendingImage;
+  pendingImage = undefined;
+  const question = typed.trim() || (image ? CIRCLE_QUESTION : '');
+  closeAsk();
+  stopLesson();
+  if (assistant.busy) await assistant.cancel();
+
+  questionStartedAt = Date.now();
+  log(`question: ${question}${image ? ' (with circled area)' : ''}`);
+  clearTimeout(slowTimer);
+  setStatus('Thinking…');
+  slowTimer = setTimeout(() => {
+    if (assistant?.busy && statusShowing) setStatus('Still working on it…');
+  }, SLOW_ANSWER_MS);
+  try {
+    await assistant.ask(question, image);
+  } catch (error) {
+    clearTimeout(slowTimer);
+    clearHighlight();
+    setStatus(error instanceof Error ? error.message : String(error), STATUS_MS);
+  }
+}
+
+function createTray(): Tray {
+  // A plain dot, drawn here so there is no image file to ship yet.
+  const size = 16;
+  const pixels = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (Math.hypot(x - 7.5, y - 7.5) > 6.5) continue;
+      pixels.set([0xd2, 0x8f, 0x3f, 0xff], (y * size + x) * 4); // BGRA
+    }
+  }
+  const icon = new Tray(nativeImage.createFromBitmap(pixels, { width: size, height: size }));
+  icon.setToolTip('AI Assist: Ctrl+Alt+A to ask');
+  icon.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Ask (Ctrl+Alt+A)', click: () => openAsk() },
+      { label: 'Replay last lesson (Ctrl+Alt+R)', click: () => play(lastLesson) },
+      { label: 'Stop (Ctrl+Alt+X)', click: stopEverything },
+      { label: 'Quit (Ctrl+Alt+Q)', click: () => app.quit() },
+    ]),
+  );
+  return icon;
+}
+
+function registerShortcut(accelerator: string, action: () => void): boolean {
+  const registered = globalShortcut.register(accelerator, action);
+  if (!registered) console.error(`Could not register ${accelerator}; another app may be using it.`);
+  return registered;
+}
+
+const isFrom = (event: IpcMainEvent, window: BrowserWindow | undefined) =>
+  Boolean(window) && event.sender === window!.webContents && event.senderFrame === window!.webContents.mainFrame;
+
+function onOverlayReady(): void {
+  rendererReady = true;
+  if (QUESTION_ON_START) void submitQuestion(QUESTION_ON_START);
+  else if (PLAY_DEMO_ON_START) play(validateOverlayLesson(demoLesson));
+  else if (askShortcutTaken) setStatus('Another app is using Ctrl+Alt+A. Right-click the tray dot to ask.', STATUS_MS);
+  else setStatus('Press Ctrl+Alt+A to ask anything.', WELCOME_MS);
+}
+
+function wireMessages(): void {
+  ipcMain.on('overlay:ready', event => {
+    if (isFrom(event, overlay)) onOverlayReady();
+  });
+  ipcMain.on('overlay:finished', event => {
+    if (!isFrom(event, overlay)) return;
+    lessonPlaying = false;
+    hideOverlayIfIdle();
+    log('finished; overlay idle');
+  });
+  ipcMain.on('overlay:report', (event, report: unknown) => {
+    if (isFrom(event, overlay)) log(JSON.stringify(report));
+  });
+  ipcMain.on('ask:submit', (event, question: unknown) => {
+    if (isFrom(event, askWindow) && typeof question === 'string') void submitQuestion(question);
+  });
+  ipcMain.on('ask:dismiss', event => {
+    if (isFrom(event, askWindow)) dismissAsk();
+  });
+  ipcMain.on('draw:started', event => {
+    if (isFrom(event, drawWindow) && circleState === 'armed') circleState = 'drawing';
+  });
+  ipcMain.on('draw:finished', (event, bounds: Rect) => {
+    if (isFrom(event, drawWindow)) void finishCircle(bounds);
+  });
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  // Launching it again while it is running opens the question box.
+  app.on('second-instance', () => openAsk());
+
+  app.whenReady().then(async () => {
+    session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+
+    const workspace = path.join(app.getPath('userData'), 'workspace');
+    await mkdir(workspace, { recursive: true });
+    assistant = new LessonAssistant(workspace, {
+      onLesson: lesson => {
+        clearTimeout(slowTimer);
+        log(`lesson ready after ${Date.now() - questionStartedAt} ms: ${JSON.stringify(lesson)}`);
+        clearAnsweredHighlight();
+        play(lesson);
+      },
+      onFinished: finishQuestion,
+    });
+
+    wireMessages();
+    overlay = createOverlay();
+    askWindow = createAskWindow();
+    drawWindow = createDrawWindow();
+    tray = createTray();
+    askShortcutTaken = !registerShortcut(ASK_SHORTCUT, () => openAsk());
+    if (!(await startCircleKeys())) setStatus('Circling is unavailable: the keyboard hook could not start.', STATUS_MS);
+    registerShortcut(REPLAY_SHORTCUT, () => play(lastLesson));
+    registerShortcut(STOP_SHORTCUT, stopEverything);
+    registerShortcut(QUIT_SHORTCUT, () => app.quit());
+    screen.on('display-metrics-changed', () => overlay?.setBounds(overlayBounds()));
+    powerMonitor.on('resume', () => {
+      if (overlay) applyCapturePolicy(overlay);
+    });
+    powerMonitor.on('lock-screen', () => {
+      holdDetector?.reset();
+      cancelCircle();
+    });
+
+    log(`hwnd ${overlay.getNativeWindowHandle().readBigUInt64LE()} pid ${process.pid}`);
+    log(`tray ${JSON.stringify(tray.getBounds())}`);
+    if (EXIT_AFTER_MS) setTimeout(() => app.quit(), EXIT_AFTER_MS);
+
+    await drawWindow.loadFile(path.join(__dirname, '../dist-overlay/draw.html'));
+    await askWindow.loadFile(path.join(__dirname, '../dist-overlay/ask.html'));
+    await overlay.loadFile(path.join(__dirname, '../dist-overlay/index.html'));
+  }).catch(error => {
+    console.error('Overlay startup failed:', error);
+    app.quit();
+  });
+
+  app.on('will-quit', () => {
+    globalShortcut.unregisterAll();
+    tray?.destroy();
+    assistant?.stop();
+    stopHook?.();
+  });
+  // Hiding the overlay between lessons must not end the app.
+  app.on('window-all-closed', () => undefined);
+}

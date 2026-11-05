@@ -1,0 +1,39 @@
+import type { OverlayLesson } from './lesson';
+import type { Rect } from './region';
+
+export type OverlayReport =
+  | { type: 'start'; title: string; gpu: string }
+  | { type: 'line'; index: number; mode: 'voice' | 'timed'; voice: string }
+  | { type: 'fps'; fps: number; worstFrameMs: number }
+  | { type: 'error'; message: string };
+
+export interface OverlayBridge {
+  muted: boolean;
+  ready(): void;
+  finished(): void;
+  report(report: OverlayReport): void;
+  onPlay(listener: (lesson: OverlayLesson) => void): void;
+  /** A message in the caption area, such as "Thinking". Null clears it. */
+  onStatus(listener: (text: string | null) => void): void;
+  /** Ends any lesson immediately. */
+  onStop(listener: () => void): void;
+}
+
+export interface AskOptions {
+  placeholder: string;
+  /** Enter with nothing typed still sends, because the circled area is the question. */
+  allowEmpty: boolean;
+}
+
+export interface AskBridge {
+  submit(question: string): void;
+  dismiss(): void;
+  onOpen(listener: (options: AskOptions) => void): void;
+}
+
+export interface DrawBridge {
+  started(): void;
+  finished(bounds: Rect): void;
+  onBegin(listener: () => void): void;
+  onClear(listener: () => void): void;
+}

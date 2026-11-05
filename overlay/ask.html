@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; object-src 'none'"
+    />
+    <title>AI Assist ask</title>
+    <link rel="stylesheet" href="./ask.css" />
+  </head>
+  <body>
+    <form id="form">
+      <input id="question" type="text" maxlength="2000" placeholder="Ask anything" aria-label="Ask anything" spellcheck="false" autocomplete="off" />
+    </form>
+    <script type="module" src="./ask.ts"></script>
+  </body>
+</html>
