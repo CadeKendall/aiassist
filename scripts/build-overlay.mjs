@@ -10,3 +10,4 @@ await electronEntry('electron/overlay-main.ts', 'dist-electron/overlay-main.cjs'
 await electronEntry('electron/overlay-preload.ts', 'dist-electron/overlay-preload.cjs');
 await electronEntry('electron/ask-preload.ts', 'dist-electron/ask-preload.cjs');
 await electronEntry('electron/draw-preload.ts', 'dist-electron/draw-preload.cjs');
+await electronEntry('electron/voice-preload.ts', 'dist-electron/voice-preload.cjs');

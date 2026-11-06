@@ -4,11 +4,14 @@ import path from 'node:path';
 import { demoLesson } from '../shared/demo-lesson';
 import { validateOverlayLesson, type OverlayLesson } from '../shared/lesson';
 import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/region';
+import { cleanTranscript } from '../shared/wav';
 import { HoldDetector } from './hold-detector';
+import { WhisperEngine } from './whisper';
 import { LessonAssistant, type AssistantResult } from './lesson-assistant';
 
 const ASK_SHORTCUT = 'CommandOrControl+Alt+A';
 const REPLAY_SHORTCUT = 'CommandOrControl+Alt+R';
+const TALK_SHORTCUT = 'CommandOrControl+Alt+V';
 const STOP_SHORTCUT = 'CommandOrControl+Alt+X';
 const QUIT_SHORTCUT = 'CommandOrControl+Alt+Q';
 
@@ -26,6 +29,11 @@ const IMAGE_QUALITY = 85;
 const CIRCLE_PLACEHOLDER = 'What do you want to know about this?';
 const CIRCLE_QUESTION = 'Explain what I circled.';
 
+const MAX_RECORDING_MS = 60_000;
+const MIN_RECORDING_MS = 400;
+/** Sixteen-bit mono at Whisper's rate, for the longest recording, with some slack. */
+const MAX_WAV_BYTES = 44 + 16000 * 2 * 65;
+
 // Testing switches. Normal use sets none of these.
 const SHOW_IN_CAPTURE = process.env.OVERLAY_SHOW_IN_CAPTURE === '1';
 const MUTED = process.env.OVERLAY_MUTED === '1';
@@ -33,6 +41,8 @@ const LOG_REPORTS = process.env.OVERLAY_LOG === '1';
 const PLAY_DEMO_ON_START = process.env.OVERLAY_DEMO === '1';
 const QUESTION_ON_START = process.env.OVERLAY_QUESTION;
 const SAVE_CIRCLE_TO = process.env.OVERLAY_SAVE_CIRCLE;
+/** Saves the recording here and stops, without running speech recognition. */
+const SAVE_VOICE_TO = process.env.OVERLAY_SAVE_VOICE;
 const EXIT_AFTER_MS = Number(process.env.OVERLAY_EXIT_AFTER_MS) || 0;
 
 let overlay: BrowserWindow | undefined;
@@ -45,6 +55,14 @@ let circleDisplay: Electron.Display | undefined;
 let pendingImage: string | undefined;
 let holdDetector: HoldDetector | undefined;
 let stopHook: (() => void) | undefined;
+let voiceWindow: BrowserWindow | undefined;
+let whisper: WhisperEngine | undefined;
+/** requested: waiting for the microphone. listening: recording. finishing: turning it into text. */
+let voiceState: 'idle' | 'requested' | 'listening' | 'finishing' = 'idle';
+let voiceStartedAt = 0;
+let voiceTimer: ReturnType<typeof setTimeout> | undefined;
+/** Goes up on every cancel, so a transcript that arrives afterwards is thrown away. */
+let voiceAttempt = 0;
 let tray: Tray | undefined;
 let assistant: LessonAssistant | undefined;
 let rendererReady = false;
@@ -201,8 +219,107 @@ function createDrawWindow(): BrowserWindow {
   return window;
 }
 
+/** Never shown. It only exists so the microphone runs in a page of its own. */
+function createVoiceWindow(): BrowserWindow {
+  const window = new BrowserWindow({
+    show: false,
+    skipTaskbar: true,
+    title: 'AI Assist microphone',
+    webPreferences: {
+      preload: path.join(__dirname, 'voice-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  lockDown(window);
+  return window;
+}
+
+function beginTalking(): void {
+  // The shortcut repeats while held, so only the first press counts.
+  if (voiceState !== 'idle' || !voiceWindow) return;
+  voiceState = 'requested';
+  voiceAttempt += 1;
+  cancelCircle();
+  // Otherwise the microphone would hear the lesson.
+  stopLesson();
+  voiceTimer = setTimeout(stopTalking, MAX_RECORDING_MS);
+  voiceWindow.webContents.send('voice:start');
+  log('voice: requested');
+}
+
+function stopTalking(): void {
+  if (voiceState !== 'requested' && voiceState !== 'listening') return;
+  clearTimeout(voiceTimer);
+  const tooShort = voiceState === 'requested' || Date.now() - voiceStartedAt < MIN_RECORDING_MS;
+  if (tooShort) {
+    voiceAttempt += 1;
+    voiceState = 'idle';
+    voiceWindow?.webContents.send('voice:cancel');
+    setStatus('Hold Ctrl+Alt+V while you speak.', STATUS_MS);
+    log('voice: too short');
+    return;
+  }
+  voiceState = 'finishing';
+  voiceWindow?.webContents.send('voice:stop');
+  setStatus('Transcribing…');
+}
+
+function cancelTalking(): void {
+  if (voiceState === 'idle') return;
+  clearTimeout(voiceTimer);
+  voiceState = 'idle';
+  voiceAttempt += 1;
+  voiceWindow?.webContents.send('voice:cancel');
+  setStatus(null);
+  log('voice: cancelled');
+}
+
+function voiceFailed(message: string): void {
+  clearTimeout(voiceTimer);
+  voiceState = 'idle';
+  voiceAttempt += 1;
+  setStatus(message, STATUS_MS);
+  log(`voice: failed: ${message}`);
+}
+
+async function finishTalking(wav: Uint8Array): Promise<void> {
+  const attempt = voiceAttempt;
+  if (voiceState !== 'finishing' || !whisper) return;
+  log(`voice: recorded ${wav.length} bytes`);
+  if (SAVE_VOICE_TO) {
+    await writeFile(SAVE_VOICE_TO, wav);
+    voiceState = 'idle';
+    setStatus(null);
+    return;
+  }
+  let text: string;
+  const started = Date.now();
+  try {
+    text = cleanTranscript(await whisper.transcribe(wav, percent => {
+      if (attempt === voiceAttempt) setStatus(`Downloading the speech model: ${percent}%`);
+    }));
+  } catch (error) {
+    if (attempt === voiceAttempt) voiceFailed(error instanceof Error ? error.message : String(error));
+    return;
+  }
+  // Cancelled while it was being transcribed.
+  if (attempt !== voiceAttempt) return;
+  voiceState = 'idle';
+  log(`voice: transcribed in ${Date.now() - started} ms: ${text}`);
+  if (!text) {
+    setStatus("I didn't catch that. Try again?", STATUS_MS);
+    return;
+  }
+  void submitQuestion(text, `“${text.slice(0, 200)}”`);
+}
+
 function beginCircle(): void {
-  if (!drawWindow || circleState !== 'idle') return;
+  if (!drawWindow || circleState !== 'idle' || voiceState !== 'idle') return;
+  // The box for an earlier circle is open, and you may be about to press V to speak into it.
+  if (pendingImage && askWindow?.isVisible()) return;
   dismissAsk();
   clearHighlight();
   circleDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -292,13 +409,20 @@ async function startCircleKeys(): Promise<boolean> {
       },
     });
     holdDetector = detector;
+    const endsTalking = (keycode: number) => keycode === UiohookKey.V || keycode === UiohookKey.Ctrl || keycode === UiohookKey.Alt;
     // Only the left keys: AltGr, used for typing on many keyboards, reports as Ctrl plus right Alt.
     const classify = (keycode: number) => (keycode === UiohookKey.Ctrl ? 'ctrl' : keycode === UiohookKey.Alt ? 'alt' : 'other');
     uIOhook.on('keydown', event => {
-      if (event.keycode === UiohookKey.Escape) cancelCircle();
+      if (event.keycode === UiohookKey.Escape) {
+        cancelCircle();
+        cancelTalking();
+      }
       detector.keyDown(classify(event.keycode));
     });
-    uIOhook.on('keyup', event => detector.keyUp(classify(event.keycode)));
+    uIOhook.on('keyup', event => {
+      detector.keyUp(classify(event.keycode));
+      if (endsTalking(event.keycode)) stopTalking();
+    });
     uIOhook.start();
     stopHook = () => uIOhook.stop();
     return true;
@@ -353,6 +477,7 @@ function stopEverything(): void {
   setStatus(null);
   stopLesson();
   cancelCircle();
+  cancelTalking();
   dismissAsk();
   clearHighlight();
 }
@@ -413,7 +538,7 @@ function finishQuestion(result: AssistantResult): void {
   }
 }
 
-async function submitQuestion(typed: string): Promise<void> {
+async function submitQuestion(typed: string, status = 'Thinking…'): Promise<void> {
   if (!assistant) return;
   // Taken first: closing the box counts as dismissing it, which would throw the picture away.
   const image = pendingImage;
@@ -426,7 +551,7 @@ async function submitQuestion(typed: string): Promise<void> {
   questionStartedAt = Date.now();
   log(`question: ${question}${image ? ' (with circled area)' : ''}`);
   clearTimeout(slowTimer);
-  setStatus('Thinking…');
+  setStatus(status);
   slowTimer = setTimeout(() => {
     if (assistant?.busy && statusShowing) setStatus('Still working on it…');
   }, SLOW_ANSWER_MS);
@@ -498,6 +623,24 @@ function wireMessages(): void {
   ipcMain.on('ask:dismiss', event => {
     if (isFrom(event, askWindow)) dismissAsk();
   });
+  ipcMain.on('voice:listening', event => {
+    if (!isFrom(event, voiceWindow) || voiceState !== 'requested') return;
+    voiceState = 'listening';
+    voiceStartedAt = Date.now();
+    setStatus('Listening…');
+    log('voice: listening');
+  });
+  ipcMain.on('voice:audio', (event, wav: unknown) => {
+    if (!isFrom(event, voiceWindow) || !(wav instanceof ArrayBuffer) || wav.byteLength > MAX_WAV_BYTES) return;
+    void finishTalking(new Uint8Array(wav));
+  });
+  ipcMain.on('voice:too-short', event => {
+    if (isFrom(event, voiceWindow) && voiceState === 'finishing') voiceFailed('Hold Ctrl+Alt+V while you speak.');
+  });
+  ipcMain.on('voice:failed', (event, message: unknown) => {
+    if (!isFrom(event, voiceWindow) || typeof message !== 'string' || voiceState === 'idle') return;
+    voiceFailed(message === 'blocked' ? 'The microphone is blocked. Allow desktop apps in Windows microphone privacy settings.' : `Could not record: ${message.slice(0, 200)}`);
+  });
   ipcMain.on('draw:started', event => {
     if (isFrom(event, drawWindow) && circleState === 'armed') circleState = 'drawing';
   });
@@ -513,7 +656,13 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', () => openAsk());
 
   app.whenReady().then(async () => {
-    session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    // The hidden microphone page is the only thing allowed to ask for anything.
+    const isVoiceMic = (contents: Electron.WebContents | null, permission: string) => permission === 'media' && contents === voiceWindow?.webContents;
+    session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+      const mediaTypes = (details as Electron.MediaAccessPermissionRequest).mediaTypes ?? [];
+      callback(isVoiceMic(contents, permission) && mediaTypes.every(type => type === 'audio'));
+    });
+    session.defaultSession.setPermissionCheckHandler((contents, permission) => permission !== 'media' || isVoiceMic(contents, permission));
 
     const workspace = path.join(app.getPath('userData'), 'workspace');
     await mkdir(workspace, { recursive: true });
@@ -527,13 +676,17 @@ if (!app.requestSingleInstanceLock()) {
       onFinished: finishQuestion,
     });
 
+    whisper = new WhisperEngine({ directory: path.join(app.getPath('userData'), 'whisper') });
     wireMessages();
     overlay = createOverlay();
     askWindow = createAskWindow();
     drawWindow = createDrawWindow();
+    voiceWindow = createVoiceWindow();
     tray = createTray();
     askShortcutTaken = !registerShortcut(ASK_SHORTCUT, () => openAsk());
-    if (!(await startCircleKeys())) setStatus('Circling is unavailable: the keyboard hook could not start.', STATUS_MS);
+    // Letting go is only visible through the hook, so talking needs it as well.
+    if (await startCircleKeys()) registerShortcut(TALK_SHORTCUT, beginTalking);
+    else setStatus('Circling and talking are unavailable: the keyboard hook could not start.', STATUS_MS);
     registerShortcut(REPLAY_SHORTCUT, () => play(lastLesson));
     registerShortcut(STOP_SHORTCUT, stopEverything);
     registerShortcut(QUIT_SHORTCUT, () => app.quit());
@@ -550,6 +703,7 @@ if (!app.requestSingleInstanceLock()) {
     log(`tray ${JSON.stringify(tray.getBounds())}`);
     if (EXIT_AFTER_MS) setTimeout(() => app.quit(), EXIT_AFTER_MS);
 
+    await voiceWindow.loadFile(path.join(__dirname, '../dist-overlay/voice.html'));
     await drawWindow.loadFile(path.join(__dirname, '../dist-overlay/draw.html'));
     await askWindow.loadFile(path.join(__dirname, '../dist-overlay/ask.html'));
     await overlay.loadFile(path.join(__dirname, '../dist-overlay/index.html'));

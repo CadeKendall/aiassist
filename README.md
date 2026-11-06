@@ -14,13 +14,14 @@ npm run overlay
 It runs in the background with no window. Press **Ctrl+Alt+A**, type a question and press Enter. Codex writes a lesson, which plays as speech, captions and a 3D model, then hides itself. Clicks pass through the overlay, and it stays out of screenshots.
 
 - **Hold left Ctrl+Alt and drag** to circle part of the screen, then type your request in the box that opens. Only the circled area is sent to Codex, and Enter on its own asks for an explanation
+- **Hold Ctrl+Alt+V** and speak, then let go to send (press X while holding to discard). With the circle prompt box open, your speech becomes the request about that area. The first use downloads whisper.cpp and its 148 MB speech model, and speech is transcribed on this computer
 - **Ctrl+Alt+A** asks a question (Esc closes the box)
 - **Ctrl+Alt+R** replays the last lesson, or a built-in demo
 - **Ctrl+Alt+X** stops the current answer
 - **Ctrl+Alt+Q** quits
 - The dot in the system tray has the same options
 
-It uses your existing Codex CLI login (`codex login`). Codex runs read-only with no shell, web or other tools, and its only ability is playing a lesson. Lessons are checked JSON (`shared/lesson.ts`), and nothing in a lesson is executed. Voice input and screen awareness are not connected yet.
+It uses your existing Codex CLI login (`codex login`). Codex runs read-only with no shell, web or other tools, and its only ability is playing a lesson. Lessons are checked JSON (`shared/lesson.ts`), and nothing in a lesson is executed. Only the text of what you say is sent to Codex, never the audio.
 
 To check how Windows sees the overlay, run `scripts/check-overlay.ps1 -OutDir <folder>`. It takes a screenshot of your screen and saves it in that folder.
 

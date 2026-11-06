@@ -13,6 +13,7 @@ export default defineConfig({
         main: path.resolve('overlay/index.html'),
         ask: path.resolve('overlay/ask.html'),
         draw: path.resolve('overlay/draw.html'),
+        voice: path.resolve('overlay/voice.html'),
       },
     },
   },

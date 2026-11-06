@@ -31,6 +31,17 @@ export interface AskBridge {
   onOpen(listener: (options: AskOptions) => void): void;
 }
 
+export interface VoiceBridge {
+  /** The microphone is open and recording. */
+  listening(): void;
+  audio(wav: ArrayBuffer): void;
+  tooShort(): void;
+  failed(message: string): void;
+  onStart(listener: () => void): void;
+  onStop(listener: () => void): void;
+  onCancel(listener: () => void): void;
+}
+
 export interface DrawBridge {
   started(): void;
   finished(bounds: Rect): void;
