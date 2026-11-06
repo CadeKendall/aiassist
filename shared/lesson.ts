@@ -58,7 +58,7 @@ const stepSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('unlabel'), part: id }),
 ]);
 
-const lineSchema = z.strictObject({
+export const lineSchema = z.strictObject({
   /** One spoken sentence, also shown as the caption. */
   say: z.string().min(1).max(240),
   /** Applied when this line's speech starts. */

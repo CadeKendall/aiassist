@@ -1,5 +1,5 @@
 import type { OverlayBridge } from '../shared/overlay-bridge';
-import type { OverlayLesson } from '../shared/lesson';
+import type { LessonLine, OverlayLesson } from '../shared/lesson';
 import { Narrator } from './narrator';
 import { Stage } from './stage';
 
@@ -52,17 +52,41 @@ function startLoop(): void {
 // Each play gets a number, so replaying cleanly abandons a lesson still running.
 let currentPlay = 0;
 
-async function play(lesson: OverlayLesson): Promise<void> {
-  const thisPlay = ++currentPlay;
-  const stale = () => thisPlay !== currentPlay;
-  narrator.stop();
-  caption.classList.remove('visible');
-  stage.load(lesson);
-  startLoop();
-  bridge.report({ type: 'start', title: lesson.title, gpu: stage.gpuName });
-  caption.textContent = '';
+// Lines can arrive faster or slower than they are spoken, so they wait here.
+let queue: LessonLine[] = [];
+let noMoreLines = false;
+let wake: (() => void) | undefined;
 
-  for (const [index, line] of lesson.lines.entries()) {
+function nudge(): void {
+  wake?.();
+  wake = undefined;
+}
+
+function begin(): number {
+  currentPlay += 1;
+  nudge();
+  queue = [];
+  noMoreLines = false;
+  narrator.stop();
+  stage.begin();
+  startLoop();
+  bridge.report({ type: 'start', title: 'lesson', gpu: stage.gpuName });
+  return currentPlay;
+}
+
+async function perform(thisPlay: number): Promise<void> {
+  const stale = () => thisPlay !== currentPlay;
+  let index = 0;
+  for (;;) {
+    const line = queue.shift();
+    if (!line) {
+      if (noMoreLines) break;
+      await new Promise<void>(resolve => {
+        wake = resolve;
+      });
+      if (stale()) return;
+      continue;
+    }
     const mode = await narrator.speak(line.say, () => {
       if (stale()) return;
       caption.textContent = line.say;
@@ -70,12 +94,12 @@ async function play(lesson: OverlayLesson): Promise<void> {
       for (const step of line.steps) stage.apply(step);
     });
     if (stale()) return;
-    bridge.report({ type: 'line', index, mode, voice: narrator.voiceName() });
+    bridge.report({ type: 'line', index: index++, mode, voice: narrator.voiceName() });
     await wait(GAP_BETWEEN_LINES_MS);
     if (stale()) return;
   }
 
-  await wait(HOLD_AFTER_LESSON_MS);
+  if (index > 0) await wait(HOLD_AFTER_LESSON_MS);
   if (stale()) return;
   caption.classList.remove('visible');
   stage.fadeAll();
@@ -87,9 +111,27 @@ async function play(lesson: OverlayLesson): Promise<void> {
   bridge.finished();
 }
 
+function start(thisPlay: number): void {
+  perform(thisPlay).catch(error => {
+    bridge.report({ type: 'error', message: String(error) });
+    bridge.finished();
+  });
+}
+
+function play(lesson: OverlayLesson): void {
+  caption.classList.remove('visible');
+  const thisPlay = begin();
+  for (const part of lesson.parts) stage.addPart(part);
+  stage.settle();
+  queue = [...lesson.lines];
+  noMoreLines = true;
+  start(thisPlay);
+}
+
 // Ends the lesson on the spot, leaving nothing on screen.
 function stop(): void {
   currentPlay += 1;
+  nudge();
   narrator.stop();
   cancelAnimationFrame(frameRequest);
   caption.classList.remove('visible');
@@ -98,17 +140,25 @@ function stop(): void {
 }
 
 bridge.onStop(stop);
+bridge.onMuted(muted => narrator.setMuted(muted));
 
 bridge.onStatus(text => {
   caption.textContent = text ?? '';
   caption.classList.toggle('visible', text !== null);
 });
 
-bridge.onPlay(lesson => {
-  play(lesson).catch(error => {
-    bridge.report({ type: 'error', message: String(error) });
-    bridge.finished();
-  });
+bridge.onPlay(play);
+
+// "Thinking" stays in the caption until the first line replaces it.
+bridge.onStreamBegin(() => start(begin()));
+bridge.onStreamPart(part => stage.addPart(part));
+bridge.onStreamLine(line => {
+  queue.push(line);
+  nudge();
+});
+bridge.onStreamEnd(() => {
+  noMoreLines = true;
+  nudge();
 });
 
 window.addEventListener('error', event => bridge.report({ type: 'error', message: event.message }));

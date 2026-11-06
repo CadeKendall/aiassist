@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { OverlayLesson } from '../shared/lesson';
+import type { LessonLine, LessonPart, OverlayLesson } from '../shared/lesson';
 import type { OverlayBridge } from '../shared/overlay-bridge';
 
 const bridge: OverlayBridge = {
@@ -12,6 +12,21 @@ const bridge: OverlayBridge = {
   },
   onStatus: listener => {
     ipcRenderer.on('overlay:status', (_event, text: string | null) => listener(text));
+  },
+  onStreamBegin: listener => {
+    ipcRenderer.on('overlay:stream-begin', () => listener());
+  },
+  onStreamPart: listener => {
+    ipcRenderer.on('overlay:stream-part', (_event, part: LessonPart) => listener(part));
+  },
+  onStreamLine: listener => {
+    ipcRenderer.on('overlay:stream-line', (_event, line: LessonLine) => listener(line));
+  },
+  onStreamEnd: listener => {
+    ipcRenderer.on('overlay:stream-end', () => listener());
+  },
+  onMuted: listener => {
+    ipcRenderer.on('overlay:muted', (_event, muted: boolean) => listener(muted));
   },
   onStop: listener => {
     ipcRenderer.on('overlay:stop', () => listener());

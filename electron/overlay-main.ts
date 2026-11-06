@@ -1,17 +1,20 @@
 ﻿import { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, screen, session, Tray, type IpcMainEvent } from 'electron';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { demoLesson } from '../shared/demo-lesson';
 import { validateOverlayLesson, type OverlayLesson } from '../shared/lesson';
+import type { StreamItem } from '../shared/lesson-stream';
 import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/region';
 import { cleanTranscript } from '../shared/wav';
 import { HoldDetector } from './hold-detector';
+import { loadSettings, saveSettings } from './settings';
 import { WhisperEngine } from './whisper';
 import { LessonAssistant, type AssistantResult } from './lesson-assistant';
 
 const ASK_SHORTCUT = 'CommandOrControl+Alt+A';
 const REPLAY_SHORTCUT = 'CommandOrControl+Alt+R';
 const TALK_SHORTCUT = 'CommandOrControl+Alt+V';
+const MUTE_SHORTCUT = 'CommandOrControl+Alt+M';
 const STOP_SHORTCUT = 'CommandOrControl+Alt+X';
 const QUIT_SHORTCUT = 'CommandOrControl+Alt+Q';
 
@@ -19,6 +22,7 @@ const ASK_WIDTH = 640;
 const ASK_HEIGHT = 64;
 const ASK_BOTTOM_GAP = 110;
 
+const MUTE_NOTICE_MS = 2000;
 const WELCOME_MS = 5000;
 const STATUS_MS = 7000;
 const SLOW_ANSWER_MS = 20_000;
@@ -36,16 +40,20 @@ const MAX_WAV_BYTES = 44 + 16000 * 2 * 65;
 
 // Testing switches. Normal use sets none of these.
 const SHOW_IN_CAPTURE = process.env.OVERLAY_SHOW_IN_CAPTURE === '1';
-const MUTED = process.env.OVERLAY_MUTED === '1';
+const FORCE_MUTED = process.env.OVERLAY_MUTED === '1';
 const LOG_REPORTS = process.env.OVERLAY_LOG === '1';
 const PLAY_DEMO_ON_START = process.env.OVERLAY_DEMO === '1';
 const QUESTION_ON_START = process.env.OVERLAY_QUESTION;
 const SAVE_CIRCLE_TO = process.env.OVERLAY_SAVE_CIRCLE;
 /** Saves the recording here and stops, without running speech recognition. */
 const SAVE_VOICE_TO = process.env.OVERLAY_SAVE_VOICE;
+/** Runs this recording through speech recognition as if it had just been spoken. */
+const VOICE_FILE_ON_START = process.env.OVERLAY_VOICE_FILE;
 const EXIT_AFTER_MS = Number(process.env.OVERLAY_EXIT_AFTER_MS) || 0;
 
 let overlay: BrowserWindow | undefined;
+let muted = false;
+let settingsFile = '';
 let askWindow: BrowserWindow | undefined;
 let drawWindow: BrowserWindow | undefined;
 /** Armed while the keys are held, drawing while the mouse is down, then capturing. */
@@ -68,6 +76,9 @@ let assistant: LessonAssistant | undefined;
 let rendererReady = false;
 let lastLesson: OverlayLesson = demoLesson;
 let lessonPlaying = false;
+/** A lesson is still being written, so more pieces may arrive. */
+let streamOpen = false;
+let spokenFirstLine = false;
 let statusShowing = false;
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
 let slowTimer: ReturnType<typeof setTimeout> | undefined;
@@ -132,7 +143,7 @@ function createOverlay(): BrowserWindow {
     title: 'AI Assist overlay',
     webPreferences: {
       preload: path.join(__dirname, 'overlay-preload.cjs'),
-      additionalArguments: MUTED ? ['--overlay-muted'] : [],
+      additionalArguments: muted ? ['--overlay-muted'] : [],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -243,7 +254,10 @@ function beginTalking(): void {
   voiceState = 'requested';
   voiceAttempt += 1;
   cancelCircle();
-  // Otherwise the microphone would hear the lesson.
+  // Otherwise the microphone would hear the lesson, and this replaces the question anyway.
+  void assistant?.cancel();
+  clearTimeout(slowTimer);
+  setStatus(null);
   stopLesson();
   voiceTimer = setTimeout(stopTalking, MAX_RECORDING_MS);
   voiceWindow.webContents.send('voice:start');
@@ -455,6 +469,9 @@ function setStatus(text: string | null, hideAfterMs?: number): void {
 
 function play(lesson: OverlayLesson): void {
   if (!rendererReady) return;
+  // A replay replaces anything still being written.
+  void assistant?.cancel();
+  streamOpen = false;
   lastLesson = lesson;
   clearTimeout(statusTimer);
   statusShowing = false;
@@ -463,7 +480,31 @@ function play(lesson: OverlayLesson): void {
   overlay?.webContents.send('overlay:play', lesson);
 }
 
+function receiveItem(item: StreamItem): void {
+  if (item.kind === 'title') return log(`lesson title: ${item.title}`);
+  if (!streamOpen) {
+    streamOpen = true;
+    spokenFirstLine = false;
+    clearTimeout(slowTimer);
+    clearTimeout(statusTimer);
+    statusShowing = false;
+    lessonPlaying = true;
+    showOverlay();
+    overlay?.webContents.send('overlay:stream-begin');
+  }
+  if (item.kind === 'part') {
+    overlay?.webContents.send('overlay:stream-part', item.part);
+    return;
+  }
+  overlay?.webContents.send('overlay:stream-line', item.line);
+  if (spokenFirstLine) return;
+  spokenFirstLine = true;
+  clearAnsweredHighlight();
+  log(`first line after ${Date.now() - questionStartedAt} ms`);
+}
+
 function stopLesson(): void {
+  streamOpen = false;
   if (!lessonPlaying) return;
   lessonPlaying = false;
   overlay?.webContents.send('overlay:stop');
@@ -520,15 +561,20 @@ function closeAsk(): void {
 function finishQuestion(result: AssistantResult): void {
   clearTimeout(slowTimer);
   clearAnsweredHighlight();
-  log(`question finished after ${Date.now() - questionStartedAt} ms: ${JSON.stringify(result)}`);
-  // The caption area belongs to the lesson while one is playing.
-  if (lessonPlaying) return;
+  const lines = result.outcome === 'lesson' ? ` (${result.lesson?.lines.length ?? 'no saved'} lines)` : '';
+  log(`question finished after ${Date.now() - questionStartedAt} ms: ${result.outcome}${lines}`);
+  // Whoever cancelled has already dealt with the screen, and may have started something new on it.
+  if (result.outcome === 'cancelled') return;
+  if (result.outcome === 'lesson') {
+    if (result.lesson) lastLesson = result.lesson;
+    // The lesson plays out whatever has arrived, then ends itself.
+    if (streamOpen) overlay?.webContents.send('overlay:stream-end');
+    streamOpen = false;
+    return;
+  }
+  // Parts with no spoken line are nothing to show.
+  stopLesson();
   switch (result.outcome) {
-    case 'lesson':
-      break;
-    case 'cancelled':
-      setStatus(null);
-      break;
     case 'text':
       setStatus(result.text.slice(0, 400), STATUS_MS);
       break;
@@ -564,6 +610,27 @@ async function submitQuestion(typed: string, status = 'Thinking…'): Promise<vo
   }
 }
 
+function toggleMute(): void {
+  muted = !muted;
+  saveSettings(settingsFile, { muted });
+  overlay?.webContents.send('overlay:muted', muted);
+  tray?.setContextMenu(trayMenu());
+  log(`muted: ${muted}`);
+  // The caption area belongs to a lesson or an answer in progress.
+  const idle = !lessonPlaying && !assistant?.busy && voiceState === 'idle';
+  if (idle) setStatus(muted ? 'Speech off. Captions only.' : 'Speech on.', MUTE_NOTICE_MS);
+}
+
+function trayMenu(): Menu {
+  return Menu.buildFromTemplate([
+    { label: 'Ask (Ctrl+Alt+A)', click: () => openAsk() },
+    { label: 'Replay last lesson (Ctrl+Alt+R)', click: () => play(lastLesson) },
+    { label: 'Stop (Ctrl+Alt+X)', click: stopEverything },
+    { label: 'Mute speech (Ctrl+Alt+M)', type: 'checkbox', checked: muted, click: toggleMute },
+    { label: 'Quit (Ctrl+Alt+Q)', click: () => app.quit() },
+  ]);
+}
+
 function createTray(): Tray {
   // A plain dot, drawn here so there is no image file to ship yet.
   const size = 16;
@@ -576,14 +643,7 @@ function createTray(): Tray {
   }
   const icon = new Tray(nativeImage.createFromBitmap(pixels, { width: size, height: size }));
   icon.setToolTip('AI Assist: Ctrl+Alt+A to ask');
-  icon.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: 'Ask (Ctrl+Alt+A)', click: () => openAsk() },
-      { label: 'Replay last lesson (Ctrl+Alt+R)', click: () => play(lastLesson) },
-      { label: 'Stop (Ctrl+Alt+X)', click: stopEverything },
-      { label: 'Quit (Ctrl+Alt+Q)', click: () => app.quit() },
-    ]),
-  );
+  icon.setContextMenu(trayMenu());
   return icon;
 }
 
@@ -598,7 +658,11 @@ const isFrom = (event: IpcMainEvent, window: BrowserWindow | undefined) =>
 
 function onOverlayReady(): void {
   rendererReady = true;
-  if (QUESTION_ON_START) void submitQuestion(QUESTION_ON_START);
+  if (VOICE_FILE_ON_START) {
+    voiceState = 'finishing';
+    setStatus('Transcribing…');
+    void readFile(VOICE_FILE_ON_START).then(wav => finishTalking(new Uint8Array(wav)));
+  } else if (QUESTION_ON_START) void submitQuestion(QUESTION_ON_START);
   else if (PLAY_DEMO_ON_START) play(validateOverlayLesson(demoLesson));
   else if (askShortcutTaken) setStatus('Another app is using Ctrl+Alt+A. Right-click the tray dot to ask.', STATUS_MS);
   else setStatus('Press Ctrl+Alt+A to ask anything.', WELCOME_MS);
@@ -664,19 +728,18 @@ if (!app.requestSingleInstanceLock()) {
     });
     session.defaultSession.setPermissionCheckHandler((contents, permission) => permission !== 'media' || isVoiceMic(contents, permission));
 
+    settingsFile = path.join(app.getPath('userData'), 'settings.json');
+    muted = FORCE_MUTED || loadSettings(settingsFile).muted;
+
     const workspace = path.join(app.getPath('userData'), 'workspace');
     await mkdir(workspace, { recursive: true });
     assistant = new LessonAssistant(workspace, {
-      onLesson: lesson => {
-        clearTimeout(slowTimer);
-        log(`lesson ready after ${Date.now() - questionStartedAt} ms: ${JSON.stringify(lesson)}`);
-        clearAnsweredHighlight();
-        play(lesson);
-      },
+      onItem: receiveItem,
       onFinished: finishQuestion,
     });
 
     whisper = new WhisperEngine({ directory: path.join(app.getPath('userData'), 'whisper') });
+    assistant.warmUp();
     wireMessages();
     overlay = createOverlay();
     askWindow = createAskWindow();
@@ -689,6 +752,7 @@ if (!app.requestSingleInstanceLock()) {
     else setStatus('Circling and talking are unavailable: the keyboard hook could not start.', STATUS_MS);
     registerShortcut(REPLAY_SHORTCUT, () => play(lastLesson));
     registerShortcut(STOP_SHORTCUT, stopEverything);
+    registerShortcut(MUTE_SHORTCUT, toggleMute);
     registerShortcut(QUIT_SHORTCUT, () => app.quit());
     screen.on('display-metrics-changed', () => overlay?.setBounds(overlayBounds()));
     powerMonitor.on('resume', () => {

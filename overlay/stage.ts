@@ -1,12 +1,15 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { rootRadius, tipRadius, type LessonPart, type LessonStep, type OverlayLesson } from '../shared/lesson';
+import { rootRadius, tipRadius, type LessonPart, type LessonStep } from '../shared/lesson';
 
 const FADE_SECONDS = 0.45;
 const FOV_DEGREES = 26;
 /** Room around the model for labels. */
 const FRAME_MARGIN = 1.32;
 const LABEL_GAP_PX = 14;
+/** How quickly the view moves out to fit parts that arrive later. Higher is faster. */
+const CAMERA_EASE = 3;
+const CAMERA_DIRECTION = new THREE.Vector3(0.28, 0.26, 1).normalize();
 
 type Axis = 'x' | 'y' | 'z';
 
@@ -121,6 +124,11 @@ export class Stage {
   private readonly resize: ResizeObserver;
   private last = 0;
   private elapsed = 0;
+  private bounds = new THREE.Box3();
+  private readonly targetCenter = new THREE.Vector3();
+  private targetDistance = 0;
+  private distance = 0;
+  private viewRadius = 1;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -148,52 +156,68 @@ export class Stage {
     return String(info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
   }
 
-  load(lesson: OverlayLesson): void {
+  /** Empties the stage for a new lesson, whose parts then arrive through addPart. */
+  begin(): void {
     this.clear();
-    const bounds = new THREE.Box3();
-    for (const part of lesson.parts) {
-      const { geometry, radius } = buildPart(part);
-      const material = new THREE.MeshStandardMaterial({
-        color: part.color,
-        roughness: 0.42,
-        metalness: 0.1,
-        transparent: true,
-        opacity: 0,
-      });
-      const mesh = new THREE.Mesh(geometry, material);
-      const group = new THREE.Group();
-      group.add(mesh);
-      group.position.set(...part.position);
-      const [rx = 0, ry = 0, rz = 0] = part.rotation ?? [];
-      group.rotation.set(THREE.MathUtils.degToRad(rx), THREE.MathUtils.degToRad(ry), THREE.MathUtils.degToRad(rz));
-      group.visible = false;
-      this.root.add(group);
-
-      this.parts.set(part.id, {
-        group,
-        mesh,
-        radius,
-        baseColor: new THREE.Color(part.color),
-        target: 0,
-        fade: 0,
-        highlighted: false,
-        spin: {},
-        labelSide: 'above',
-      });
-      const centre = new THREE.Vector3(...part.position);
-      bounds.union(new THREE.Box3().setFromCenterAndSize(centre, new THREE.Vector3(radius, radius, radius).multiplyScalar(2)));
-    }
-
-    const sphere = bounds.getBoundingSphere(new THREE.Sphere());
-    this.root.position.copy(sphere.center).negate();
-    const distance = (sphere.radius * FRAME_MARGIN) / Math.sin(THREE.MathUtils.degToRad(FOV_DEGREES / 2));
-    this.camera.position.set(0.28, 0.26, 1).normalize().multiplyScalar(distance);
-    this.camera.near = Math.max(0.01, distance - sphere.radius * 3);
-    this.camera.far = distance + sphere.radius * 3;
-    this.camera.lookAt(0, 0, 0);
-    this.camera.updateProjectionMatrix();
+    this.bounds = new THREE.Box3();
+    this.distance = 0;
     this.last = 0;
     this.elapsed = 0;
+  }
+
+  addPart(part: LessonPart): void {
+    const { geometry, radius } = buildPart(part);
+    const material = new THREE.MeshStandardMaterial({
+      color: part.color,
+      roughness: 0.42,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0,
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    const group = new THREE.Group();
+    group.add(mesh);
+    group.position.set(...part.position);
+    const [rx = 0, ry = 0, rz = 0] = part.rotation ?? [];
+    group.rotation.set(THREE.MathUtils.degToRad(rx), THREE.MathUtils.degToRad(ry), THREE.MathUtils.degToRad(rz));
+    group.visible = false;
+    this.root.add(group);
+
+    this.parts.set(part.id, {
+      group,
+      mesh,
+      radius,
+      baseColor: new THREE.Color(part.color),
+      target: 0,
+      fade: 0,
+      highlighted: false,
+      spin: {},
+      labelSide: 'above',
+    });
+    const centre = new THREE.Vector3(...part.position);
+    this.bounds.union(new THREE.Box3().setFromCenterAndSize(centre, new THREE.Vector3(radius, radius, radius).multiplyScalar(2)));
+
+    const sphere = this.bounds.getBoundingSphere(new THREE.Sphere());
+    this.targetCenter.copy(sphere.center).negate();
+    this.targetDistance = (sphere.radius * FRAME_MARGIN) / Math.sin(THREE.MathUtils.degToRad(FOV_DEGREES / 2));
+    this.viewRadius = sphere.radius;
+    // The first part sets the view at once. Later ones move it gently.
+    if (this.distance === 0) this.settle();
+  }
+
+  /** Jumps straight to the final view, for a lesson whose parts are all known up front. */
+  settle(): void {
+    this.distance = this.targetDistance;
+    this.root.position.copy(this.targetCenter);
+    this.placeCamera();
+  }
+
+  private placeCamera(): void {
+    this.camera.position.copy(CAMERA_DIRECTION).multiplyScalar(this.distance);
+    this.camera.near = Math.max(0.01, this.distance - this.viewRadius * 3);
+    this.camera.far = this.distance + this.viewRadius * 3;
+    this.camera.lookAt(0, 0, 0);
+    this.camera.updateProjectionMatrix();
   }
 
   apply(step: LessonStep): void {
@@ -242,6 +266,13 @@ export class Stage {
     const dt = this.last ? Math.min((now - this.last) / 1000, 0.1) : 0;
     this.last = now;
     this.elapsed += dt;
+
+    if (this.distance > 0) {
+      const ease = 1 - Math.exp(-CAMERA_EASE * dt);
+      this.distance += (this.targetDistance - this.distance) * ease;
+      this.root.position.lerp(this.targetCenter, ease);
+      this.placeCamera();
+    }
 
     // A slow drift, so the model reads as floating.
     this.scene.rotation.y = Math.sin(this.elapsed * 0.45) * 0.07;

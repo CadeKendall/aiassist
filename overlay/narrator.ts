@@ -24,7 +24,13 @@ export class Narrator {
   private voice?: SpeechSynthesisVoice;
   private ready?: Promise<void>;
 
-  constructor(private readonly muted: boolean) {}
+  constructor(private muted: boolean) {}
+
+  /** Muting cuts off the current line. The lesson carries on as captions. */
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (muted) speechSynthesis.cancel();
+  }
 
   voiceName(): string {
     return this.voice?.name ?? 'none';
@@ -32,7 +38,6 @@ export class Narrator {
 
   private prepare(): Promise<void> {
     this.ready ??= (async () => {
-      if (this.muted) return;
       const voices = await loadVoices();
       this.voice = voices.find(v => v.lang.startsWith('en') && /natural/i.test(v.name)) ?? voices.find(v => v.lang.startsWith('en')) ?? voices[0];
     })();
@@ -41,7 +46,15 @@ export class Narrator {
 
   async speak(text: string, onStart: () => void): Promise<SpeechMode> {
     await this.prepare();
-    if (this.voice && (await this.speakAloud(text, onStart))) return 'voice';
+    if (this.muted || !this.voice) return this.speakSilently(text, onStart);
+    let shown = false;
+    const show = () => {
+      shown = true;
+      onStart();
+    };
+    if (await this.speakAloud(text, show)) return 'voice';
+    // A voice that never started has not shown the line yet.
+    if (shown) return 'timed';
     return this.speakSilently(text, onStart);
   }
 

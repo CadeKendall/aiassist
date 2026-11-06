@@ -4,12 +4,14 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { LessonAssistant, type AssistantResult } from '../electron/lesson-assistant';
-import { demoLesson } from '../shared/demo-lesson';
-import type { OverlayLesson } from '../shared/lesson';
+import type { StreamItem } from '../shared/lesson-stream';
 
 const tick = async () => {
   for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
 };
+
+const PART = '{"part":{"id":"a","shape":"sphere","color":"#112233","position":[0,0,0],"radius":1}}\n';
+const LINE = '{"say":"Hello.","steps":[{"op":"show","part":"a"}]}\n';
 
 function harness(options: { signedIn?: boolean } = {}) {
   const child = new EventEmitter() as ChildProcessWithoutNullStreams;
@@ -41,54 +43,51 @@ function harness(options: { signedIn?: boolean } = {}) {
   });
   Object.assign(child, { stdout, stderr: new PassThrough(), stdin, kill: () => true });
 
-  const lessons: OverlayLesson[] = [];
+  const items: StreamItem[] = [];
   const results: AssistantResult[] = [];
-  const assistant = new LessonAssistant(
-    '.',
-    { onLesson: lesson => lessons.push(lesson), onFinished: result => results.push(result) },
-    () => child,
-  );
-  const callTool = (id: number, args: unknown, tool = 'play_lesson') =>
-    send({ id, method: 'item/tool/call', params: { threadId: 'thread-1', turnId: `turn-${turns}`, tool, arguments: args } });
+  const assistant = new LessonAssistant('.', { onItem: item => items.push(item), onFinished: result => results.push(result) }, () => child);
+  const write = (delta: string, turn = turns) =>
+    send({ method: 'item/agentMessage/delta', params: { threadId: 'thread-1', turnId: `turn-${turn}`, delta } });
   const completeTurn = () =>
     send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: `turn-${turns}`, status: 'completed' } } });
-  const toolReply = (id: number) => received.find(message => message.id === id && !message.method)?.result;
+  const replyTo = (id: number) => received.find(message => message.id === id && !message.method)?.result;
 
-  return { assistant, child, send, received, lessons, results, callTool, completeTurn, toolReply };
+  return { assistant, child, send, received, items, results, write, completeTurn, replyTo };
 }
 
-test('a valid lesson reaches the overlay and the question finishes once', async () => {
+test('pieces reach the overlay as they are written, before the turn ends', async () => {
   const h = harness();
   await h.assistant.ask('How do gears work?');
   await tick();
-  h.callTool(100, { lesson: demoLesson });
+  h.write(PART);
+  h.write(LINE.slice(0, 10));
   await tick();
-  assert.equal(h.lessons.length, 1);
-  assert.equal(h.toolReply(100).success, true);
+  assert.deepEqual(h.items.map(item => item.kind), ['part']);
+  h.write(LINE.slice(10));
+  await tick();
+  assert.deepEqual(h.items.map(item => item.kind), ['part', 'line']);
+  assert.equal(h.results.length, 0);
+
   h.completeTurn();
   await tick();
-  assert.deepEqual(h.results, [{ outcome: 'lesson' }]);
+  assert.equal(h.results.length, 1);
+  assert.equal(h.results[0].outcome, 'lesson');
+  assert.equal((h.results[0] as { lesson?: { lines: unknown[] } }).lesson?.lines.length, 1);
   assert.equal(h.assistant.busy, false);
 });
 
-test('a bad lesson never plays, and Codex is told why so it can retry', async () => {
+test('a last line with no newline still counts', async () => {
   const h = harness();
   await h.assistant.ask('Explain');
   await tick();
-  const broken = structuredClone(demoLesson) as OverlayLesson;
-  broken.lines[0].steps.push({ op: 'show', part: 'absent' });
-  h.callTool(100, { lesson: broken });
+  h.write(PART + LINE.trim());
+  h.completeTurn();
   await tick();
-  assert.equal(h.lessons.length, 0);
-  assert.equal(h.toolReply(100).success, false);
-  assert.match(h.toolReply(100).contentItems[0].text, /missing part/);
-
-  h.callTool(101, JSON.stringify({ lesson: demoLesson }));
-  await tick();
-  assert.equal(h.lessons.length, 1);
+  assert.deepEqual(h.items.map(item => item.kind), ['part', 'line']);
+  assert.equal(h.results[0].outcome, 'lesson');
 });
 
-test('the session is locked down: read-only, ephemeral and one tool', async () => {
+test('the session is locked down: read-only, ephemeral and no tools', async () => {
   const h = harness();
   await h.assistant.ask('Explain');
   await tick();
@@ -96,33 +95,63 @@ test('the session is locked down: read-only, ephemeral and one tool', async () =
   assert.equal(start.sandbox, 'read-only');
   assert.equal(start.approvalPolicy, 'never');
   assert.equal(start.ephemeral, true);
-  assert.deepEqual(start.dynamicTools.map((tool: any) => tool.name), ['play_lesson']);
+  assert.equal(start.dynamicTools, undefined);
 });
 
-test('other tools are refused and approval requests are declined', async () => {
+test('tool calls are refused and approval requests are declined', async () => {
   const h = harness();
   await h.assistant.ask('Explain');
   await tick();
-  h.callTool(100, { command: 'dir' }, 'run_shell');
+  h.send({ id: 100, method: 'item/tool/call', params: { threadId: 'thread-1', tool: 'run_shell', arguments: { command: 'dir' } } });
   h.send({ id: 101, method: 'item/commandExecution/requestApproval', params: {} });
   h.send({ id: 102, method: 'item/fileChange/requestApproval', params: {} });
   await tick();
-  assert.equal(h.toolReply(100).success, false);
-  assert.equal(h.toolReply(101).decision, 'decline');
-  assert.equal(h.toolReply(102).decision, 'decline');
+  assert.equal(h.replyTo(100).success, false);
+  assert.equal(h.replyTo(101).decision, 'decline');
+  assert.equal(h.replyTo(102).decision, 'decline');
 });
 
-test('a reply with no lesson falls back to its text', async () => {
+test('a reply that is not a lesson falls back to its text', async () => {
   const h = harness();
   await h.assistant.ask('Hello');
   await tick();
-  h.send({ method: 'item/agentMessage/delta', params: { threadId: 'thread-1', turnId: 'turn-1', delta: 'Hello there.' } });
+  h.write('Hello there.');
   h.completeTurn();
   await tick();
   assert.deepEqual(h.results, [{ outcome: 'text', text: 'Hello there.' }]);
 });
 
-test('cancelling interrupts the turn, and a late lesson is refused', async () => {
+test('parts with no spoken line are an error, not garbled text', async () => {
+  const h = harness();
+  await h.assistant.ask('Explain');
+  await tick();
+  h.write(PART);
+  h.completeTurn();
+  await tick();
+  assert.equal(h.results[0].outcome, 'error');
+});
+
+test('a failure after lines were spoken still counts as a lesson', async () => {
+  const h = harness();
+  await h.assistant.ask('Explain');
+  await tick();
+  h.write(PART + LINE);
+  await tick();
+  h.send({ method: 'error', params: { threadId: 'thread-1', error: { message: 'boom' } } });
+  await tick();
+  assert.equal(h.results[0].outcome, 'lesson');
+});
+
+test('a failure before anything was spoken is reported', async () => {
+  const h = harness();
+  await h.assistant.ask('Explain');
+  await tick();
+  h.send({ method: 'error', params: { threadId: 'thread-1', error: { message: 'boom' } } });
+  await tick();
+  assert.deepEqual(h.results, [{ outcome: 'error', message: 'boom' }]);
+});
+
+test('cancelling interrupts the turn, and anything written later is ignored', async () => {
   const h = harness();
   await h.assistant.ask('Explain');
   await tick();
@@ -131,10 +160,9 @@ test('cancelling interrupts the turn, and a late lesson is refused', async () =>
   assert.ok(h.received.some(message => message.method === 'turn/interrupt'));
   assert.deepEqual(h.results, [{ outcome: 'cancelled' }]);
 
-  h.callTool(100, { lesson: demoLesson });
+  h.write(PART + LINE);
   await tick();
-  assert.equal(h.lessons.length, 0);
-  assert.equal(h.toolReply(100).success, false);
+  assert.equal(h.items.length, 0);
 });
 
 test('late messages from a cancelled question cannot affect the next one', async () => {
@@ -145,18 +173,16 @@ test('late messages from a cancelled question cannot affect the next one', async
   await h.assistant.ask('Second');
   await tick();
   h.send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted' } } });
-  h.send({ method: 'item/agentMessage/delta', params: { threadId: 'thread-1', turnId: 'turn-1', delta: 'stale' } });
-  h.send({ id: 100, method: 'item/tool/call', params: { threadId: 'thread-1', turnId: 'turn-1', tool: 'play_lesson', arguments: { lesson: demoLesson } } });
+  h.write(PART + LINE, 1);
   await tick();
   assert.equal(h.assistant.busy, true);
-  assert.equal(h.lessons.length, 0);
-  assert.equal(h.toolReply(100).success, false);
+  assert.equal(h.items.length, 0);
 
-  h.callTool(101, { lesson: demoLesson });
+  h.write(PART + LINE);
   h.completeTurn();
   await tick();
-  assert.equal(h.lessons.length, 1);
-  assert.deepEqual(h.results, [{ outcome: 'cancelled' }, { outcome: 'lesson' }]);
+  assert.equal(h.items.length, 2);
+  assert.deepEqual(h.results.map(result => result.outcome), ['cancelled', 'lesson']);
 });
 
 test('not being signed in gives instructions, not a hang', async () => {
@@ -182,6 +208,7 @@ test('follow-ups stay in the same conversation', async () => {
   const h = harness();
   await h.assistant.ask('First');
   await tick();
+  h.write(PART + LINE);
   h.completeTurn();
   await tick();
   await h.assistant.ask('Second');
@@ -204,6 +231,26 @@ test('a typed question sends no image', async () => {
   await h.assistant.ask('What is this?');
   await tick();
   assert.equal(h.received.find(message => message.method === 'turn/start').params.input.length, 1);
+});
+
+test('warming up connects once, and the first question reuses it', async () => {
+  const h = harness();
+  h.assistant.warmUp();
+  await h.assistant.ask('First');
+  await tick();
+  assert.equal(h.received.filter(message => message.method === 'initialize').length, 1);
+  assert.equal(h.received.filter(message => message.method === 'thread/start').length, 1);
+  assert.equal(h.received.filter(message => message.method === 'turn/start').length, 1);
+});
+
+test('a failed warm-up stays quiet, and the question reports it', async () => {
+  const h = harness({ signedIn: false });
+  h.assistant.warmUp();
+  await tick();
+  assert.equal(h.results.length, 0);
+  await h.assistant.ask('First');
+  await tick();
+  assert.equal(h.results[0].outcome, 'error');
 });
 
 test('empty and oversized questions are rejected before reaching Codex', async () => {
