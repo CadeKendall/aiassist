@@ -22,13 +22,20 @@ test('the instructions name every shape and step the format accepts', () => {
 
 test('settings survive a restart, and a damaged file means the defaults', () => {
   const file = path.join(mkdtempSync(path.join(tmpdir(), 'settings-')), 'nested', 'settings.json');
-  assert.deepEqual(loadSettings(file), { muted: false });
-  saveSettings(file, { muted: true });
-  assert.deepEqual(loadSettings(file), { muted: true });
+  const defaults = { muted: false, seeScreen: true };
+  assert.deepEqual(loadSettings(file), defaults);
+  saveSettings(file, { muted: true, seeScreen: false });
+  assert.deepEqual(loadSettings(file), { muted: true, seeScreen: false });
   writeFileSync(file, '{ not json');
-  assert.deepEqual(loadSettings(file), { muted: false });
+  assert.deepEqual(loadSettings(file), defaults);
   writeFileSync(file, '{"muted":"yes"}');
-  assert.deepEqual(loadSettings(file), { muted: false });
+  assert.deepEqual(loadSettings(file), defaults);
+});
+
+test('a settings file from before screen sharing keeps its choice and gets the default', () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'settings-')), 'settings.json');
+  writeFileSync(file, '{"muted":true}');
+  assert.deepEqual(loadSettings(file), { muted: true, seeScreen: true });
 });
 
 function fakeSpeech() {

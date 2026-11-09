@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { LessonAssistant, type AssistantResult } from '../electron/lesson-assistant';
+import { INSTRUCTIONS, LessonAssistant, SCREEN_NOTE, type AssistantResult } from '../electron/lesson-assistant';
 import type { StreamItem } from '../shared/lesson-stream';
 
 const tick = async () => {
@@ -224,6 +224,23 @@ test('a circled area goes to Codex as an image with the question', async () => {
   const input = h.received.find(message => message.method === 'turn/start').params.input;
   assert.equal(input[0].text, 'What is this?');
   assert.deepEqual(input[1], { type: 'image', url: 'data:image/jpeg;base64,AAAA' });
+});
+
+test('a whole-screen picture is labeled, so Codex can ignore it when it is irrelevant', async () => {
+  const h = harness();
+  await h.assistant.ask('Why is the sky blue?', 'data:image/jpeg;base64,AAAA', 'screen');
+  await tick();
+  const input = h.received.find(message => message.method === 'turn/start').params.input;
+  assert.equal(input[0].text, `Why is the sky blue?\n\n${SCREEN_NOTE}`);
+  assert.equal(input[1].type, 'image');
+  assert.ok(INSTRUCTIONS.includes(SCREEN_NOTE));
+});
+
+test('the screen note is not added when no picture was taken', async () => {
+  const h = harness();
+  await h.assistant.ask('Why is the sky blue?', undefined, 'screen');
+  await tick();
+  assert.deepEqual(h.received.find(message => message.method === 'turn/start').params.input.map((item: any) => item.text), ['Why is the sky blue?']);
 });
 
 test('a typed question sends no image', async () => {

@@ -15,6 +15,7 @@ const ASK_SHORTCUT = 'CommandOrControl+Alt+A';
 const REPLAY_SHORTCUT = 'CommandOrControl+Alt+R';
 const TALK_SHORTCUT = 'CommandOrControl+Alt+V';
 const MUTE_SHORTCUT = 'CommandOrControl+Alt+M';
+const SCREEN_SHORTCUT = 'CommandOrControl+Alt+S';
 const STOP_SHORTCUT = 'CommandOrControl+Alt+X';
 const QUIT_SHORTCUT = 'CommandOrControl+Alt+Q';
 
@@ -49,10 +50,15 @@ const SAVE_CIRCLE_TO = process.env.OVERLAY_SAVE_CIRCLE;
 const SAVE_VOICE_TO = process.env.OVERLAY_SAVE_VOICE;
 /** Runs this recording through speech recognition as if it had just been spoken. */
 const VOICE_FILE_ON_START = process.env.OVERLAY_VOICE_FILE;
+/** Uses this picture in place of the real screen, so a test never sends your desktop anywhere. */
+const SCREEN_FILE = process.env.OVERLAY_SCREEN_FILE;
+/** Saves one real capture here and quits, without asking anything. */
+const SAVE_SCREEN_TO = process.env.OVERLAY_SAVE_SCREEN;
 const EXIT_AFTER_MS = Number(process.env.OVERLAY_EXIT_AFTER_MS) || 0;
 
 let overlay: BrowserWindow | undefined;
 let muted = false;
+let seeScreen = true;
 let settingsFile = '';
 let askWindow: BrowserWindow | undefined;
 let drawWindow: BrowserWindow | undefined;
@@ -71,6 +77,10 @@ let voiceStartedAt = 0;
 let voiceTimer: ReturnType<typeof setTimeout> | undefined;
 /** Goes up on every cancel, so a transcript that arrives afterwards is thrown away. */
 let voiceAttempt = 0;
+/** The screen as it was when you finished speaking, on its way while Whisper works. */
+let screenLook: Promise<string | undefined> | undefined;
+/** Goes up when a question is stopped or replaced, so a picture still being taken is never sent. */
+let questionAttempt = 0;
 let tray: Tray | undefined;
 let assistant: LessonAssistant | undefined;
 let rendererReady = false;
@@ -253,6 +263,7 @@ function beginTalking(): void {
   if (voiceState !== 'idle' || !voiceWindow) return;
   voiceState = 'requested';
   voiceAttempt += 1;
+  questionAttempt += 1;
   cancelCircle();
   // Otherwise the microphone would hear the lesson, and this replaces the question anyway.
   void assistant?.cancel();
@@ -277,6 +288,7 @@ function stopTalking(): void {
     return;
   }
   voiceState = 'finishing';
+  screenLook = lookAtScreen();
   voiceWindow?.webContents.send('voice:stop');
   setStatus('Transcribing…');
 }
@@ -327,7 +339,7 @@ async function finishTalking(wav: Uint8Array): Promise<void> {
     setStatus("I didn't catch that. Try again?", STATUS_MS);
     return;
   }
-  void submitQuestion(text, `“${text.slice(0, 200)}”`);
+  void submitQuestion(text, `“${text.slice(0, 200)}”`, screenLook);
 }
 
 function beginCircle(): void {
@@ -368,25 +380,56 @@ function clearAnsweredHighlight(): void {
   if (circleState === 'idle' && !pendingImage) clearHighlight();
 }
 
-/** Photographs the screen and returns only the circled part. Our own windows stay out of it. */
-async function captureCircle(display: Electron.Display, bounds: Rect): Promise<string> {
+/** Our own windows are excluded from capture, so they never appear in this. */
+async function photographDisplay(display: Electron.Display): Promise<Electron.NativeImage> {
   const scale = display.scaleFactor;
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
     thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) },
   });
   const source = sources.find(entry => entry.display_id === String(display.id)) ?? sources[0];
-  if (!source) throw new Error('Could not capture the screen.');
-  let image = source.thumbnail.crop(cropRect(bounds, display.size, source.thumbnail.getSize().width / display.size.width));
+  if (!source || source.thumbnail.isEmpty()) throw new Error('Could not capture the screen.');
+  return source.thumbnail;
+}
+
+function encodeImage(picture: Electron.NativeImage): { jpeg: Buffer; size: Electron.Size } {
+  let image = picture;
   const { width, height } = image.getSize();
   const longest = Math.max(width, height);
   if (longest > MAX_IMAGE_SIDE) {
     image = image.resize({ width: Math.round((width * MAX_IMAGE_SIDE) / longest), height: Math.round((height * MAX_IMAGE_SIDE) / longest), quality: 'best' });
   }
-  const jpeg = image.toJPEG(IMAGE_QUALITY);
+  return { jpeg: image.toJPEG(IMAGE_QUALITY), size: image.getSize() };
+}
+
+const dataUrl = (jpeg: Buffer) => `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+
+/** Photographs the screen and returns only the circled part. */
+async function captureCircle(display: Electron.Display, bounds: Rect): Promise<string> {
+  const photo = await photographDisplay(display);
+  const { jpeg, size } = encodeImage(photo.crop(cropRect(bounds, display.size, photo.getSize().width / display.size.width)));
   if (SAVE_CIRCLE_TO) await writeFile(SAVE_CIRCLE_TO, jpeg);
-  log(`circle: captured ${image.getSize().width}x${image.getSize().height}, ${jpeg.length} bytes`);
-  return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+  log(`circle: captured ${size.width}x${size.height}, ${jpeg.length} bytes`);
+  return dataUrl(jpeg);
+}
+
+async function captureScreen(): Promise<Buffer> {
+  const started = Date.now();
+  const { jpeg, size } = encodeImage(await photographDisplay(screen.getDisplayNearestPoint(screen.getCursorScreenPoint())));
+  log(`screen: captured ${size.width}x${size.height}, ${jpeg.length} bytes, in ${Date.now() - started} ms`);
+  return jpeg;
+}
+
+/** The screen under your mouse, unless you turned this off or circled something instead. */
+async function lookAtScreen(): Promise<string | undefined> {
+  if (!seeScreen || pendingImage) return undefined;
+  try {
+    return dataUrl(SCREEN_FILE ? await readFile(SCREEN_FILE) : await captureScreen());
+  } catch (error) {
+    // A question without the picture is still worth answering.
+    console.error('Could not capture the screen:', error);
+    return undefined;
+  }
 }
 
 async function finishCircle(bounds: Rect): Promise<void> {
@@ -497,6 +540,7 @@ function receiveItem(item: StreamItem): void {
     return;
   }
   overlay?.webContents.send('overlay:stream-line', item.line);
+  log(`says: ${item.line.say}`);
   if (spokenFirstLine) return;
   spokenFirstLine = true;
   clearAnsweredHighlight();
@@ -513,6 +557,7 @@ function stopLesson(): void {
 
 /** Ends whatever is on screen, and any question still being answered. */
 function stopEverything(): void {
+  questionAttempt += 1;
   void assistant?.cancel();
   clearTimeout(slowTimer);
   setStatus(null);
@@ -584,25 +629,29 @@ function finishQuestion(result: AssistantResult): void {
   }
 }
 
-async function submitQuestion(typed: string, status = 'Thinking…'): Promise<void> {
+async function submitQuestion(typed: string, status = 'Thinking…', look?: Promise<string | undefined>): Promise<void> {
   if (!assistant) return;
+  const attempt = ++questionAttempt;
   // Taken first: closing the box counts as dismissing it, which would throw the picture away.
-  const image = pendingImage;
+  const circled = pendingImage;
   pendingImage = undefined;
-  const question = typed.trim() || (image ? CIRCLE_QUESTION : '');
+  const question = typed.trim() || (circled ? CIRCLE_QUESTION : '');
   closeAsk();
   stopLesson();
   if (assistant.busy) await assistant.cancel();
 
   questionStartedAt = Date.now();
-  log(`question: ${question}${image ? ' (with circled area)' : ''}`);
   clearTimeout(slowTimer);
   setStatus(status);
   slowTimer = setTimeout(() => {
     if (assistant?.busy && statusShowing) setStatus('Still working on it…');
   }, SLOW_ANSWER_MS);
   try {
-    await assistant.ask(question, image);
+    const whole = circled ? undefined : await (look ?? lookAtScreen());
+    // Stopped or replaced while the picture was being taken.
+    if (attempt !== questionAttempt) return;
+    log(`question: ${question}${circled ? ' (with circled area)' : whole ? ' (with screen)' : ''}`);
+    await assistant.ask(question, circled ?? whole, circled ? 'circled' : 'screen');
   } catch (error) {
     clearTimeout(slowTimer);
     clearHighlight();
@@ -610,15 +659,25 @@ async function submitQuestion(typed: string, status = 'Thinking…'): Promise<vo
   }
 }
 
+/** Saves a changed setting and says so. The caption area belongs to any lesson in progress. */
+function settingChanged(notice: string): void {
+  saveSettings(settingsFile, { muted, seeScreen });
+  tray?.setContextMenu(trayMenu());
+  const idle = !lessonPlaying && !assistant?.busy && voiceState === 'idle';
+  if (idle) setStatus(notice, MUTE_NOTICE_MS);
+}
+
 function toggleMute(): void {
   muted = !muted;
-  saveSettings(settingsFile, { muted });
   overlay?.webContents.send('overlay:muted', muted);
-  tray?.setContextMenu(trayMenu());
   log(`muted: ${muted}`);
-  // The caption area belongs to a lesson or an answer in progress.
-  const idle = !lessonPlaying && !assistant?.busy && voiceState === 'idle';
-  if (idle) setStatus(muted ? 'Speech off. Captions only.' : 'Speech on.', MUTE_NOTICE_MS);
+  settingChanged(muted ? 'Speech off. Captions only.' : 'Speech on.');
+}
+
+function toggleSeeScreen(): void {
+  seeScreen = !seeScreen;
+  log(`see screen: ${seeScreen}`);
+  settingChanged(seeScreen ? 'Questions now include your screen.' : 'Screen off. Only circled areas are sent.');
 }
 
 function trayMenu(): Menu {
@@ -627,6 +686,7 @@ function trayMenu(): Menu {
     { label: 'Replay last lesson (Ctrl+Alt+R)', click: () => play(lastLesson) },
     { label: 'Stop (Ctrl+Alt+X)', click: stopEverything },
     { label: 'Mute speech (Ctrl+Alt+M)', type: 'checkbox', checked: muted, click: toggleMute },
+    { label: 'Include my screen with questions (Ctrl+Alt+S)', type: 'checkbox', checked: seeScreen, click: toggleSeeScreen },
     { label: 'Quit (Ctrl+Alt+Q)', click: () => app.quit() },
   ]);
 }
@@ -658,8 +718,11 @@ const isFrom = (event: IpcMainEvent, window: BrowserWindow | undefined) =>
 
 function onOverlayReady(): void {
   rendererReady = true;
-  if (VOICE_FILE_ON_START) {
+  if (SAVE_SCREEN_TO) {
+    void captureScreen().then(jpeg => writeFile(SAVE_SCREEN_TO, jpeg)).finally(() => app.quit());
+  } else if (VOICE_FILE_ON_START) {
     voiceState = 'finishing';
+    screenLook = lookAtScreen();
     setStatus('Transcribing…');
     void readFile(VOICE_FILE_ON_START).then(wav => finishTalking(new Uint8Array(wav)));
   } else if (QUESTION_ON_START) void submitQuestion(QUESTION_ON_START);
@@ -729,7 +792,9 @@ if (!app.requestSingleInstanceLock()) {
     session.defaultSession.setPermissionCheckHandler((contents, permission) => permission !== 'media' || isVoiceMic(contents, permission));
 
     settingsFile = path.join(app.getPath('userData'), 'settings.json');
-    muted = FORCE_MUTED || loadSettings(settingsFile).muted;
+    const settings = loadSettings(settingsFile);
+    muted = FORCE_MUTED || settings.muted;
+    seeScreen = settings.seeScreen;
 
     const workspace = path.join(app.getPath('userData'), 'workspace');
     await mkdir(workspace, { recursive: true });
@@ -753,6 +818,7 @@ if (!app.requestSingleInstanceLock()) {
     registerShortcut(REPLAY_SHORTCUT, () => play(lastLesson));
     registerShortcut(STOP_SHORTCUT, stopEverything);
     registerShortcut(MUTE_SHORTCUT, toggleMute);
+    registerShortcut(SCREEN_SHORTCUT, toggleSeeScreen);
     registerShortcut(QUIT_SHORTCUT, () => app.quit());
     screen.on('display-metrics-changed', () => overlay?.setBounds(overlayBounds()));
     powerMonitor.on('resume', () => {
