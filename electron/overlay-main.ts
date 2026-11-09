@@ -530,6 +530,13 @@ async function startCircleKeys(): Promise<boolean> {
       awaitingHookProof = false;
       log('keyboard hook: hearing input again');
     });
+    uIOhook.on('mousedown', event => {
+      if (event.button === 1) pressNote();
+    });
+    uIOhook.on('mousemove', moveNotePointer);
+    uIOhook.on('mouseup', event => {
+      if (event.button === 1) releaseNote();
+    });
     uIOhook.on('keydown', event => {
       lastHookKeyAt = Date.now();
       if (event.keycode === UiohookKey.Escape) {
@@ -570,19 +577,59 @@ let noteHeld = false;
 let noteClickable = false;
 let notePoll: NodeJS.Timeout | undefined;
 
+/** Stands in for the real mouse in tests, which must never move it. */
+let simulatedPointer: { x: number; y: number } | undefined;
+
+function notePointer(): { x: number; y: number } {
+  if (simulatedPointer) return simulatedPointer;
+  const cursor = screen.getCursorScreenPoint();
+  const bounds = overlay!.getBounds();
+  return { x: cursor.x - bounds.x, y: cursor.y - bounds.y };
+}
+
 function updateNoteClicks(): void {
   if (!overlay || overlay.isDestroyed()) return;
-  const cursor = screen.getCursorScreenPoint();
-  const bounds = overlay.getBounds();
-  const over = noteArea !== null && overlay.isVisible() && contains(noteArea, cursor.x - bounds.x, cursor.y - bounds.y);
+  const point = notePointer();
+  const over = noteArea !== null && overlay.isVisible() && contains(noteArea, point.x, point.y);
   const clickable = noteHeld || over;
   if (clickable === noteClickable) return;
   noteClickable = clickable;
   overlay.setIgnoreMouseEvents(!clickable);
 }
 
+// A window that cannot take focus has its real clicks discarded by Chromium. That is what keeps
+// a click on the note from reaching the app underneath or taking focus from it, so the presses
+// are read from the global hook instead and handed to the page.
+let notePressed = false;
+
+function sendNoteMouse(type: 'mouseDown' | 'mouseUp' | 'mouseMove'): void {
+  const { x, y } = notePointer();
+  const held = type === 'mouseDown' || (type === 'mouseMove' && notePressed);
+  overlay?.webContents.sendInputEvent({ type, x, y, button: 'left', clickCount: 1, modifiers: held ? ['leftbuttondown'] : [] });
+}
+
+function pressNote(): void {
+  if (!overlay || overlay.isDestroyed()) return;
+  updateNoteClicks();
+  if (!noteClickable) return;
+  sendNoteMouse('mouseMove');
+  notePressed = true;
+  sendNoteMouse('mouseDown');
+}
+
+function moveNotePointer(): void {
+  if (notePressed) sendNoteMouse('mouseMove');
+}
+
+function releaseNote(): void {
+  if (!notePressed) return;
+  notePressed = false;
+  sendNoteMouse('mouseUp');
+}
+
 function setNoteArea(area: Rect | null): void {
   noteArea = area;
+  if (!area) notePressed = false;
   if (area && !notePoll) notePoll = setInterval(updateNoteClicks, NOTE_POLL_MS);
   if (!area && notePoll) {
     clearInterval(notePoll);
@@ -595,28 +642,29 @@ function setNoteArea(area: Rect | null): void {
   }
 }
 
-/** Drags or closes the note with events sent only to this window, so the real mouse is untouched. */
+/** Drags or closes the note through the same steps as a real press, with the real mouse untouched. */
 function runNoteTest(): void {
-  if (!overlay || !noteArea) return;
-  const send = (type: 'mouseDown' | 'mouseUp' | 'mouseMove', x: number, y: number, down: boolean) =>
-    overlay!.webContents.sendInputEvent({ type, x, y, button: 'left', clickCount: 1, modifiers: down ? ['leftbuttondown'] : [] });
+  if (!noteArea) return;
+  const { x, y, width } = noteArea;
+  const at = (pointerX: number, pointerY: number) => {
+    simulatedPointer = { x: pointerX, y: pointerY };
+  };
   if (NOTE_TEST === 'close') {
-    const x = noteArea.x + noteArea.width - 17;
-    const y = noteArea.y + 16;
-    send('mouseMove', x, y, false);
-    send('mouseDown', x, y, true);
-    send('mouseUp', x, y, false);
-    return;
+    at(x + width - 17, y + 16);
+    pressNote();
+    releaseNote();
+  } else {
+    log(`note at ${x},${y}`);
+    at(x + 80, y + 16);
+    pressNote();
+    at(x - 70, y + 56);
+    moveNotePointer();
+    at(x - 220, y + 96);
+    moveNotePointer();
+    releaseNote();
+    setTimeout(() => log(`note dragged to ${noteArea?.x},${noteArea?.y}`), 400);
   }
-  const x = noteArea.x + 80;
-  const y = noteArea.y + 16;
-  log(`note at ${noteArea.x},${noteArea.y}`);
-  send('mouseMove', x, y, false);
-  send('mouseDown', x, y, true);
-  send('mouseMove', x - 150, y + 40, true);
-  send('mouseMove', x - 300, y + 80, true);
-  send('mouseUp', x - 300, y + 80, false);
-  setTimeout(() => log(`note dragged to ${noteArea?.x},${noteArea?.y}`), 400);
+  simulatedPointer = undefined;
 }
 
 function showOverlay(): void {
