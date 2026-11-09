@@ -11,7 +11,7 @@ npm run build:overlay
 npm run overlay
 ```
 
-It runs in the background with no window. Press **Ctrl+Alt+A**, type a question and press Enter. Codex writes a lesson, which plays as speech, captions and a 3D model, then hides itself. Clicks pass through the overlay, and it stays out of screenshots.
+It runs in the background with no window. Press **Ctrl+Alt+A**, type a question and press Enter. Codex writes a lesson, which plays as speech, captions and either a 3D model or a 2D diagram or graph, then hides itself. Clicks pass through the overlay, and it stays out of screenshots.
 
 - **Hold left Ctrl+Alt and drag** to circle part of the screen, then type your request in the box that opens. Only the circled area is sent to Codex, and Enter on its own asks for an explanation
 - **Hold Ctrl+Alt+V** and speak, then let go to send (press X while holding to discard). With the circle prompt box open, your speech becomes the request about that area. The first use downloads whisper.cpp and its 148 MB speech model, and speech is transcribed on this computer

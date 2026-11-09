@@ -1,4 +1,4 @@
-import type { LessonLine, LessonPart, OverlayLesson } from './lesson';
+import type { LessonFigure, LessonLine, LessonPart, OverlayLesson } from './lesson';
 import type { Rect } from './region';
 
 export type OverlayReport =
@@ -16,6 +16,7 @@ export interface OverlayBridge {
   /** A lesson that arrives piece by piece while it is being written. */
   onStreamBegin(listener: () => void): void;
   onStreamPart(listener: (part: LessonPart) => void): void;
+  onStreamFigure(listener: (figure: LessonFigure) => void): void;
   onStreamLine(listener: (line: LessonLine) => void): void;
   onStreamEnd(listener: () => void): void;
   /** A message in the caption area, such as "Thinking". Null clears it. */

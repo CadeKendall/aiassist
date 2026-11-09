@@ -50,6 +50,8 @@ const SAVE_CIRCLE_TO = process.env.OVERLAY_SAVE_CIRCLE;
 const SAVE_VOICE_TO = process.env.OVERLAY_SAVE_VOICE;
 /** Runs this recording through speech recognition as if it had just been spoken. */
 const VOICE_FILE_ON_START = process.env.OVERLAY_VOICE_FILE;
+/** Plays this saved lesson at startup, with no Codex involved. */
+const LESSON_FILE_ON_START = process.env.OVERLAY_LESSON_FILE;
 /** Uses this picture in place of the real screen, so a test never sends your desktop anywhere. */
 const SCREEN_FILE = process.env.OVERLAY_SCREEN_FILE;
 /** Saves one real capture here and quits, without asking anything. */
@@ -539,6 +541,11 @@ function receiveItem(item: StreamItem): void {
     overlay?.webContents.send('overlay:stream-part', item.part);
     return;
   }
+  if (item.kind === 'figure') {
+    log(`figure: ${item.figure.kind} ${item.figure.id}`);
+    overlay?.webContents.send('overlay:stream-figure', item.figure);
+    return;
+  }
   overlay?.webContents.send('overlay:stream-line', item.line);
   log(`says: ${item.line.say}`);
   if (spokenFirstLine) return;
@@ -725,6 +732,8 @@ function onOverlayReady(): void {
     screenLook = lookAtScreen();
     setStatus('Transcribing…');
     void readFile(VOICE_FILE_ON_START).then(wav => finishTalking(new Uint8Array(wav)));
+  } else if (LESSON_FILE_ON_START) {
+    void readFile(LESSON_FILE_ON_START, 'utf8').then(text => play(validateOverlayLesson(JSON.parse(text)))).catch(error => setStatus(String(error), STATUS_MS));
   } else if (QUESTION_ON_START) void submitQuestion(QUESTION_ON_START);
   else if (PLAY_DEMO_ON_START) play(validateOverlayLesson(demoLesson));
   else if (askShortcutTaken) setStatus('Another app is using Ctrl+Alt+A. Right-click the tray dot to ask.', STATUS_MS);
