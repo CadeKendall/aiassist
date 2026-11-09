@@ -9,11 +9,11 @@ const kinds = (items: { kind: string }[]) => items.map(item => item.kind);
 test('the example shown to Codex reads as a complete, valid lesson', () => {
   const stream = new LessonStream();
   const items = [...stream.push(LESSON_EXAMPLE), ...stream.end()];
-  assert.deepEqual(kinds(items), ['title', 'line', 'part', 'part', 'line', 'part', 'line']);
+  assert.deepEqual(kinds(items.filter(item => item.kind !== 'reveal')), ['title', 'line', 'part', 'part', 'line', 'part', 'line']);
   const lesson = stream.lesson();
   assert.equal(lesson?.title, 'Why a seesaw balances');
   assert.equal(lesson?.parts.length, 3);
-  assert.equal(lesson?.lines[0].steps.length, 0);
+  assert.deepEqual(lesson?.lines[0].steps.map(step => step.op), ['show', 'show']);
   assert.equal(lesson?.lines[1].steps.length, 3);
 });
 

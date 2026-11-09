@@ -120,18 +120,18 @@ export const FINANCE: Form[] = [
         axes = sheet.axes(FULL_CHART, xRange, yRange, 'Price at expiry', 'Profit');
         sheet.plot(axes, [[xs[0], 0], [xs[2], 0]], GREY);
       });
-      sheet.plot(axes, xs.map((x, i) => [x, profits[i]]), args.position === 'long' ? GREEN : RED, false, 'payoff');
+      sheet.plot(axes, xs.map((x, i) => [x, profits[i]]), args.position === 'long' ? GREEN : RED, false, 'payoff', 'step');
       const breakevenSide = breakeven >= args.strike ? 'right' : 'left';
-      sheet.section('breakeven', 'auxiliary', () => {
-        sheet.guide(axes, [breakeven, yRange[0]], [breakeven, yRange[1]], AMBER);
-        const [x, y] = dataToBoard(axes, [breakeven, yRange[1]]);
-        sheet.beside(x, y + 3, `Breakeven ${money(breakeven)}`, breakevenSide);
-      }, 'breakeven');
-      sheet.section('strike', 'auxiliary', () => {
+      sheet.section('strike', 'step', () => {
         sheet.guide(axes, [args.strike, yRange[0]], [args.strike, yRange[1]]);
         const [x, y] = dataToBoard(axes, [args.strike, yRange[0]]);
         sheet.beside(x, y - 3, `Strike ${money(args.strike)}`, breakevenSide === 'right' ? 'left' : 'right');
       }, 'strike');
+      sheet.section('breakeven', 'step', () => {
+        sheet.guide(axes, [breakeven, yRange[0]], [breakeven, yRange[1]], AMBER);
+        const [x, y] = dataToBoard(axes, [breakeven, yRange[1]]);
+        sheet.beside(x, y + 3, `Breakeven ${money(breakeven)}`, breakevenSide);
+      }, 'breakeven');
       return sheet.result();
     },
   ),
@@ -144,9 +144,9 @@ export const FINANCE: Form[] = [
       const sheet = new Sheet('cash');
       const labels = args.flows.map((_, year) => (year === 0 ? 'Now' : `Yr ${year}`));
       const irr = internalRate(args.flows);
-      sheet.headline(`NPV at ${percent(args.rate)}: ${money(netPresentValue(args.flows, args.rate))}${irr === undefined ? '' : `   IRR: ${percent(irr)}`}`, 'npv');
       sheet.add({ id: 'flows', kind: 'bars', x: 80, y: 27, width: 150, height: 37, color: BLUE, labels, values: args.flows, yLabel: 'Cash flow' });
-      sheet.add({ id: 'present_values', kind: 'bars', x: 80, y: 67, width: 150, height: 37, color: GREEN, labels, values: args.flows.map((flow, year) => presentValue(flow, args.rate, year)), yLabel: 'Present value' });
+      sheet.add({ id: 'present_values', kind: 'bars', x: 80, y: 67, width: 150, height: 37, color: GREEN, labels, values: args.flows.map((flow, year) => presentValue(flow, args.rate, year)), yLabel: 'Present value' }, 'step');
+      sheet.headline(`NPV at ${percent(args.rate)}: ${money(netPresentValue(args.flows, args.rate))}${irr === undefined ? '' : `   IRR: ${percent(irr)}`}`, 'npv', 'step');
       return sheet.result();
     },
   ),
@@ -162,7 +162,7 @@ export const FINANCE: Form[] = [
       const axes = sheet.axes(LEGEND_CHART, [0, args.years], range(values, true), 'Years', 'Value', 'chart');
       args.rates.forEach((r, index) => {
         const points = Array.from({ length: args.years + 1 }, (_, year) => [year, compounded(args.principal, r, year, args.contribution)] as [number, number]);
-        sheet.plot(axes, points, PALETTE[index], true, `growth${index}`);
+        sheet.plot(axes, points, PALETTE[index], true, `growth${index}`, 'step');
       });
       sheet.legend(args.rates.map((r, index) => ({ color: PALETTE[index], text: `${percent(r)}: ${money(values[index])}` })));
       return sheet.result();
@@ -184,12 +184,12 @@ export const FINANCE: Form[] = [
       const axes = sheet.axes(LEGEND_CHART, [1, Math.max(2, args.years)], yRange, 'Year', 'Paid that year', 'chart');
       const line = (key: 'interest' | 'principal') => years.map((year, index) => [index + 1, year[key]] as [number, number]);
       const solo = (points: [number, number][]) => (points.length > 1 ? points : [points[0], [2, points[0][1]] as [number, number]]);
-      sheet.plot(axes, solo(line('interest')), RED, true, 'interest');
-      sheet.plot(axes, solo(line('principal')), GREEN, true, 'principal');
+      sheet.plot(axes, solo(line('interest')), RED, true, 'interest', 'step');
+      sheet.plot(axes, solo(line('principal')), GREEN, true, 'principal', 'step');
       sheet.legend([{ color: RED, text: 'Interest' }, { color: GREEN, text: 'Principal' }]);
       const crossing = years.findIndex(year => year.principal > year.interest);
       if (crossing > 0) {
-        sheet.section('crossover', 'auxiliary', () => {
+        sheet.section('crossover', 'step', () => {
           sheet.guide(axes, [crossing + 1, yRange[0]], [crossing + 1, yRange[1]], AMBER);
           const [x, y] = dataToBoard(axes, [crossing + 1, yRange[1]]);
           sheet.beside(x, y + 3, `Principal overtakes interest in year ${crossing + 1}`, crossing + 1 > args.years / 2 ? 'left' : 'right');
@@ -200,7 +200,7 @@ export const FINANCE: Form[] = [
   ),
   form(
     'supply_demand',
-    'shift ("none", "demand_up", "demand_down", "supply_up" or "supply_down"; supply_up means more is supplied), and optionally good. Ids: demand, supply, equilibrium, shift (appears a line later)',
+    'shift ("none", "demand_up", "demand_down", "supply_up" or "supply_down"; supply_up means more is supplied), and optionally good. Ids: demand, supply, equilibrium (the starting point only), shift (the moved curve together with the new point)',
     z.strictObject({ shift: z.enum(['none', 'demand_up', 'demand_down', 'supply_up', 'supply_down']), good: label.optional() }),
     { shift: 'demand_up', good: 'Coffee' },
     args => {
@@ -228,7 +228,7 @@ export const FINANCE: Form[] = [
         curveLabel(11.3, 11.3, 'S');
       }, 'supply');
       const base = equilibrium(0, 0);
-      sheet.section('equilibrium', 'auxiliary', () => mark(base.quantity, base.price, AMBER), 'equilibrium');
+      sheet.section('equilibrium', 'step', () => mark(base.quantity, base.price, AMBER), 'equilibrium');
       if (args.shift !== 'none') {
         const [demandShift, supplyShift] = SHIFTS[args.shift];
         const moved = equilibrium(demandShift, supplyShift);
@@ -280,7 +280,7 @@ export const FINANCE: Form[] = [
         const center = 5 + width * (index + 0.5);
         const half = width / 2 - 4;
         const quarter = half / 2;
-        sheet.section(`account${index}`, 'auxiliary', () => {
+        sheet.section(`account${index}`, 'step', () => {
           sheet.text(center, 11, clip(account.name, Math.floor(width / 2.2)), args.accounts.length > 1 ? 'medium' : 'large');
           sheet.line([center - half, 18], [center + half, 18], WHITE);
           sheet.line([center, 18], [center, 72], WHITE);
@@ -310,26 +310,26 @@ export const FINANCE: Form[] = [
       const assets = signedList(args.assets);
       const claims = signedList(args.liabilities) + signedList(args.equity);
       const gap = assets - claims;
-      sheet.headline(Math.abs(gap) < 0.005 ? `Balanced: assets = liabilities + equity = ${money(assets)}` : `Does not balance: off by ${money(Math.abs(gap))}`, 'check');
       const entries = (title: string, list: typeof args.assets, nameX: number, valueX: number, top: number): number => {
         sheet.text((nameX + valueX) / 2, top, title, 'medium');
         list.forEach((entry, index) => row(sheet, clip(entry.text, 30), money(entry.amount), nameX, valueX, top + 7 + index * 6));
         return top + 7 + list.length * 6;
       };
-      sheet.section('assets', 'auxiliary', () => {
+      sheet.section('assets', 'step', () => {
         const end = entries('Assets', args.assets, 26, 62, 14);
         sheet.line([10, end], [76, end], WHITE);
         row(sheet, 'Total', money(assets), 26, 62, end + 4);
       }, 'assets');
       let bottom = 14;
-      sheet.section('liabilities', 'auxiliary', () => {
+      sheet.section('liabilities', 'step', () => {
         bottom = entries('Liabilities', args.liabilities, 104, 140, 14);
       }, 'liabilities');
-      sheet.section('equity', 'auxiliary', () => {
+      sheet.section('equity', 'step', () => {
         const end = entries('Equity', args.equity, 104, 140, bottom + 4);
         sheet.line([88, end], [154, end], WHITE);
         row(sheet, 'Total', money(claims), 104, 140, end + 4);
       }, 'equity');
+      sheet.headline(Math.abs(gap) < 0.005 ? `Balanced: assets = liabilities + equity = ${money(assets)}` : `Does not balance: off by ${money(Math.abs(gap))}`, 'check', 'step');
       return sheet.result();
     },
   ),
@@ -355,7 +355,7 @@ export const FINANCE: Form[] = [
         const x = 5 + slot * (index + 0.5);
         const upper = Math.min(yOf(from), yOf(to));
         const height = Math.max(0.8, Math.abs(yOf(from) - yOf(to)));
-        sheet.section(`bar${index}`, 'auxiliary', () => {
+        sheet.section(`bar${index}`, 'step', () => {
           sheet.box(x, upper + height / 2, slot * 0.7, height, color);
           sheet.text(x, upper - 2.6, money(value));
           sheet.text(x, 80, clip(name, Math.floor(slot / 1.5)));
@@ -384,7 +384,7 @@ export const FINANCE: Form[] = [
       sheet.headline(`Lowest risk: ${Math.round(best * 100)}% ${args.a.text}, ${Math.round((1 - best) * 100)}% ${args.b.text}`);
       const axes = sheet.axes(FULL_CHART, [0, Math.max(args.a.risk, args.b.risk) * 1.25], range(curve.map(entry => entry[1]), false, 0.35), 'Risk (%)', 'Return (%)', 'chart');
       sheet.plot(axes, curve, BLUE, true, 'frontier');
-      const mark = (at: [number, number], id: string, name: string, color: string, side: 'left' | 'right' = 'right') => sheet.section(id, 'auxiliary', () => {
+      const mark = (at: [number, number], id: string, name: string, color: string, side: 'left' | 'right' = 'right') => sheet.section(id, id === 'minimum' ? 'step' : 'auxiliary', () => {
         const [x, y] = dataToBoard(axes, at);
         sheet.dot(x, y, color, 1.6);
         const roomOnLeft = x - name.length * 1.6 - 3 > chartFrame(axes).left;
@@ -411,7 +411,7 @@ export const FINANCE: Form[] = [
       });
       const axes = sheet.axes(FULL_CHART, [0, end], range(curve.map(entry => entry[1]), false, 0.15), 'Yield (%)', 'Price', 'chart');
       sheet.plot(axes, curve, BLUE, true, 'curve');
-      sheet.section('par', 'auxiliary', () => {
+      sheet.section('par', 'step', () => {
         sheet.guide(axes, [0, args.face], [args.coupon, args.face]);
         const [x, y] = dataToBoard(axes, [args.coupon, args.face]);
         sheet.dot(x, y, GREEN, 1.5);
@@ -420,11 +420,11 @@ export const FINANCE: Form[] = [
       if (args.yield !== undefined) {
         const price = bondPrice(args.face, args.coupon, args.years, args.yield);
         const kind = price > args.face + 0.005 ? 'a premium' : price < args.face - 0.005 ? 'a discount' : 'par';
-        sheet.headline(`At a ${percent(args.yield)} yield: ${money(price)}, at ${kind}`);
-        sheet.section('marker', 'auxiliary', () => {
+        sheet.headline(`${args.years}-year bond, ${percent(args.coupon)} coupon`);
+        sheet.section('marker', 'step', () => {
           const [x, y] = dataToBoard(axes, [args.yield!, price]);
           sheet.dot(x, y, AMBER, 1.6);
-          sheet.text(x + 10, y - 3, money(price));
+          sheet.beside(x, y - 3, `${money(price)} at ${percent(args.yield!)}: ${kind === 'par' ? 'par' : kind}`);
         }, 'marker');
       } else {
         sheet.headline(`${args.years}-year bond, ${percent(args.coupon)} coupon`);
@@ -442,20 +442,21 @@ export const FINANCE: Form[] = [
       const units = breakEvenUnits(args.fixed, args.price, args.variable);
       const end = units * 2;
       const value = units * args.price;
-      sheet.headline(`Breaks even at ${Math.ceil(units).toLocaleString('en-US')} units, ${money(value)} in sales`);
+      sheet.headline(`Fixed costs ${money(args.fixed)}, ${money(args.price - args.variable)} earned per unit`);
       const axes = sheet.axes(FULL_CHART, [0, end], [0, end * args.price * 1.08], 'Units sold', 'Dollars', 'chart');
       sheet.plot(axes, [[0, 0], [end, end * args.price]], GREEN, false, 'revenue');
-      sheet.plot(axes, [[0, args.fixed], [end, args.fixed + end * args.variable]], RED, false, 'cost');
+      sheet.plot(axes, [[0, args.fixed], [end, args.fixed + end * args.variable]], RED, false, 'cost', 'step');
       const named = (x: number, y: number, text: string) => {
         const [bx, by] = dataToBoard(axes, [x, y]);
         sheet.text(bx, by, text, 'medium');
       };
       named(end * 0.22, end * args.price * 0.72, 'Loss on the left');
       named(end * 0.8, end * args.price * 0.3, 'Profit on the right');
-      sheet.section('point', 'auxiliary', () => {
+      sheet.section('point', 'step', () => {
         sheet.guide(axes, [units, 0], [units, value], AMBER);
         const [x, y] = dataToBoard(axes, [units, value]);
         sheet.dot(x, y, AMBER, 1.6);
+        sheet.beside(x, y - 3, `Breaks even at ${Math.ceil(units).toLocaleString('en-US')} units, ${money(value)}`, 'left', 2);
       }, 'point');
       return sheet.result();
     },

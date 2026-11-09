@@ -28,6 +28,9 @@ const bridge: OverlayBridge = {
   onStreamFigure: listener => {
     ipcRenderer.on('overlay:stream-figure', (_event, figure: LessonFigure) => listener(figure));
   },
+  onStreamReveal: listener => {
+    ipcRenderer.on('overlay:stream-reveal', (_event, steps: LessonLine['steps']) => listener(steps));
+  },
   onStreamLine: listener => {
     ipcRenderer.on('overlay:stream-line', (_event, line: LessonLine) => listener(line));
   },

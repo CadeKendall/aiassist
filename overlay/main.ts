@@ -186,6 +186,8 @@ async function perform(thisPlay: number): Promise<void> {
         board.apply(step);
       }
       stops = planPointer(line.say, line.steps, pointerTargets);
+      // Better gone than resting on something the sentence has moved on from.
+      if (!stops.length) pointer.hide();
     }, chars => {
       if (stale()) return;
       while (stops.length && stops[0].at <= chars) pointer.aim(stops.shift()!.part);
@@ -264,6 +266,12 @@ bridge.onStreamBegin(() => start(begin()));
 bridge.onStreamPart(part => {
   addPart(part);
   showNote();
+});
+bridge.onStreamReveal(steps => {
+  for (const step of steps) {
+    stage.apply(step);
+    board.apply(step);
+  }
 });
 bridge.onStreamFigure(figure => {
   addFigure(figure);

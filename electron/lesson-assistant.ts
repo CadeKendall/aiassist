@@ -96,7 +96,9 @@ For a 2D lesson, write one "diagram" line whenever the idea has a structure, and
 - "cycle": nodes in order; edges are optional
 - "timeline": nodes in order, each with an optional "date"
 - {"diagram":{"type":"compare","columns":[{"id","text","items":["short point"]}]}}: 2 to 4 things side by side
-Ready-made forms do the math and layout for you, and are always better than drawing the same thing yourself. Write {"diagram":{"type":"NAME", ...fields}} with these fields. Percents are written 8 for 8%. Use the numbers from the question or screen, or simple round ones if none are given. Everything appears by itself on the next line unless noted, and the listed ids can be used in steps such as "highlight", "label" and "flow".
+Ready-made forms do the math and layout for you, and are always better than drawing the same thing yourself. Write {"diagram":{"type":"NAME", ...fields}} with these fields. Percents are written 8 for 8%. Use the numbers from the question or screen, or simple round ones if none are given. The picture builds itself up over the first few lines, so you do not need "show" steps for it. In each line, "highlight" only what that sentence is about, and "unhighlight" the previous thing, using the listed ids. "flow" also works on arrows. After a form, write no other figures, since they would land on top of it.
+
+However you draw, write the picture right after the first line and before any other, so it appears while the first line is being spoken. Leave the finished picture on screen through the last line: never hide everything at the end, and remove a label once the lesson has moved past it.
 ${FORM_INSTRUCTIONS}
 
 Node ids are letters, numbers and underscores. Reveal things with "show" on a node or column id. An arrow appears by itself once both of its ends are showing, and its id is from-to-to, for "flow" and "highlight".

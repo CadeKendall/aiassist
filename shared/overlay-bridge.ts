@@ -23,6 +23,7 @@ export interface OverlayBridge {
   onStreamBegin(listener: () => void): void;
   onStreamPart(listener: (part: LessonPart) => void): void;
   onStreamFigure(listener: (figure: LessonFigure) => void): void;
+  onStreamReveal(listener: (steps: LessonLine['steps']) => void): void;
   onStreamLine(listener: (line: LessonLine) => void): void;
   onStreamEnd(listener: () => void): void;
   /** A message in the caption area, such as "Thinking". Null clears it. */

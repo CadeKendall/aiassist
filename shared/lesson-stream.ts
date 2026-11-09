@@ -1,5 +1,5 @@
 import { layOut, type LaidOut, type Role } from './layout';
-import { buildForm } from './packs/index';
+import { buildForm, formProblem } from './packs/index';
 import { isDuplicate, repairFigure, repairPart } from './model-repair';
 import { diagramSchema, figureProblem, figureSchema, lineSchema, partSchema, rootRadius, validateOverlayLesson, type LessonFigure, type LessonLine, type LessonPart, type OverlayLesson } from './lesson';
 
@@ -8,12 +8,18 @@ const MAX_FIGURES = 100;
 const MAX_LINES = 60;
 const MAX_STEPS = 40;
 const MAX_TITLE = 120;
+/** A ready-made picture finishes building within this many lines, as lessons run about five or six. */
+const STEP_LINES = 4;
 
 export type StreamItem =
   | { kind: 'title'; title: string }
   | { kind: 'part'; part: LessonPart }
   | { kind: 'figure'; figure: LessonFigure }
-  | { kind: 'line'; line: LessonLine };
+  | { kind: 'line'; line: LessonLine }
+  /** Show these now, without waiting for the next line. */
+  | { kind: 'reveal'; steps: LessonLine['steps'] }
+  /** Something was skipped, and why. Only for the log. */
+  | { kind: 'problem'; message: string };
 
 /**
  * Reads a lesson as it is written, one JSON object per line of text. Each piece is
@@ -36,6 +42,11 @@ export class LessonStream {
   private readonly autoLinks: { id: string; from: string; to: string }[] = [];
   /** Things meant to appear in turn. If a line does not show one, it brings on the next. */
   private readonly stepped: string[] = [];
+  /** Laid-out boxes, which the lesson normally shows itself. */
+  private readonly nodes: string[] = [];
+  private firstStepsShown = false;
+  /** A ready-made picture is complete, so anything drawn by hand would land on top of it. */
+  private usedForm = false;
 
   get lineCount(): number {
     return this.lines.length;
@@ -81,9 +92,9 @@ export class LessonStream {
     if (typeof value !== 'object' || value === null) return [];
     const record = value as Record<string, unknown>;
     if (typeof record.say === 'string') return this.readLine(record);
-    if ('part' in record) return this.readPart(record.part);
-    if ('figure' in record) return this.readFigure(record.figure);
-    if ('diagram' in record) return this.readDiagram(record.diagram);
+    if ('part' in record) return this.withEarlyReveal(this.readPart(record.part));
+    if ('figure' in record) return this.withEarlyReveal(this.readFigure(record.figure));
+    if ('diagram' in record) return this.withEarlyReveal(this.readDiagram(record.diagram));
     if (typeof record.title === 'string' && !this.title) {
       this.title = record.title.trim().slice(0, MAX_TITLE);
       return this.title ? [{ kind: 'title', title: this.title }] : [];
@@ -108,7 +119,7 @@ export class LessonStream {
 
   private readFigure(value: unknown): StreamItem[] {
     const parsed = figureSchema.safeParse(value);
-    if (!parsed.success || this.figures.size >= MAX_FIGURES || this.parts.length > 0) return [];
+    if (!parsed.success || this.figures.size >= MAX_FIGURES || this.parts.length > 0 || this.usedForm) return [];
     return this.addFigure(parsed.data);
   }
 
@@ -119,6 +130,7 @@ export class LessonStream {
     this.figures.set(figure.id, figure);
     if (role === 'auxiliary') this.unrevealed.set(figure.id, 1);
     if (role === 'step') this.stepped.push(figure.id);
+    if (role === 'node') this.nodes.push(figure.id);
     if (!role) this.unrevealed.set(figure.id, 0);
     if (role === 'link' && figure.kind === 'link') this.autoLinks.push({ id: figure.id, from: figure.from, to: figure.to });
     return [{ kind: 'figure', figure }];
@@ -128,20 +140,52 @@ export class LessonStream {
     if (this.parts.length > 0) return [];
     const parsed = diagramSchema.safeParse(value);
     const laidOut: LaidOut | undefined = parsed.success ? layOut(parsed.data) : buildForm(value);
-    if (!laidOut) return [];
+    if (!laidOut) return [{ kind: 'problem', message: formProblem(value) }];
+    this.usedForm = !parsed.success;
     const { figures, roles } = laidOut;
     return figures.flatMap(figure => (this.figures.size < MAX_FIGURES ? this.addFigure(figure, roles.get(figure.id) ?? 'node') : []));
   }
 
-  /** Lessons forget to reveal things. This reveals them, without undoing a deliberate later reveal. */
-  private withReveals(steps: LessonLine['steps']): LessonLine['steps'] {
-    const added: LessonLine['steps'] = [];
-    const reveal = (part: string) => {
+  private revealer(added: LessonLine['steps']): (part: string) => void {
+    return part => {
       if (this.shown.has(part)) return;
       this.shown.add(part);
       this.unrevealed.delete(part);
       added.push({ op: 'show', part });
     };
+  }
+
+  /**
+   * The first line is spoken as soon as it is written, usually before the picture exists, so
+   * waiting for the next line leaves the first several seconds blank. It is also kept on that
+   * line, so a replay shows it at the same point.
+   */
+  private withEarlyReveal(items: StreamItem[]): StreamItem[] {
+    if (this.lines.length !== 1 || !items.some(item => item.kind === 'part' || item.kind === 'figure')) return items;
+    const steps: LessonLine['steps'] = [];
+    const reveal = this.revealer(steps);
+    for (const part of [...this.unrevealed.keys()]) reveal(part);
+    if (this.nodes.length) reveal(this.nodes[0]);
+    if (!this.firstStepsShown && this.stepped.length) {
+      this.firstStepsShown = true;
+      this.stepped.slice(0, this.stepBatch()).forEach(reveal);
+    }
+    for (const link of this.autoLinks) {
+      if (this.shown.has(link.from) && this.shown.has(link.to)) reveal(link.id);
+    }
+    if (!steps.length) return items;
+    this.lines[0].steps = [...steps, ...this.lines[0].steps].slice(0, MAX_STEPS);
+    return [...items, { kind: 'reveal', steps }];
+  }
+
+  private stepBatch(): number {
+    return Math.ceil(this.stepped.length / STEP_LINES);
+  }
+
+  /** Lessons forget to reveal things. This reveals them, without undoing a deliberate later reveal. */
+  private withReveals(steps: LessonLine['steps']): LessonLine['steps'] {
+    const added: LessonLine['steps'] = [];
+    const reveal = this.revealer(added);
     const keepsHidden = new Set(['hide', 'unhighlight', 'unlabel', 'stop', 'solid', 'uncut']);
     for (const step of steps) {
       if (step.op === 'show') {
@@ -152,8 +196,10 @@ export class LessonStream {
       }
     }
     const showsAStep = steps.some(step => !keepsHidden.has(step.op) && this.stepped.includes(step.part));
-    const nextStep = this.stepped.find(part => !this.shown.has(part));
-    if (!showsAStep && nextStep) reveal(nextStep);
+    if (!showsAStep) {
+      const waiting = this.stepped.filter(part => !this.shown.has(part));
+      waiting.slice(0, this.lines.length >= STEP_LINES - 1 ? waiting.length : this.stepBatch()).forEach(reveal);
+    }
     // Written at least one line ago and still not revealed, so it was forgotten.
     for (const [part, age] of this.unrevealed) {
       if (age >= 1) reveal(part);

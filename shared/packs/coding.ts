@@ -142,7 +142,7 @@ export const CODING: Form[] = [
         depth.set(bucket, position + 1);
         if (position >= 4) return;
         const id = `e${index}`;
-        sheet.box(42 + position * 31, yOf(bucket), 24, boxHeight, PALETTE[bucket % PALETTE.length], entry.value ? `${entry.key}: ${entry.value}` : entry.key, id);
+        sheet.box(42 + position * 31, yOf(bucket), 24, boxHeight, PALETTE[bucket % PALETTE.length], entry.value ? `${entry.key}: ${entry.value}` : entry.key, id, 'step');
         sheet.link(lastInBucket.get(bucket) ?? `b${bucket}`, id);
         lastInBucket.set(bucket, id);
       });
@@ -180,7 +180,7 @@ export const CODING: Form[] = [
       sheet.headline('How work grows with input size');
       const axes = sheet.axes(LEGEND_CHART, [1, BIG_O_END], [0, BIG_O_TOP], 'Input size n', 'Operations', 'chart');
       const unique = [...new Set(args.curves)];
-      unique.forEach((name, index) => sheet.plot(axes, curveUpTo(COMPLEXITIES[name], BIG_O_END, BIG_O_TOP), PALETTE[index], true, `curve${index}`));
+      unique.forEach((name, index) => sheet.plot(axes, curveUpTo(COMPLEXITIES[name], BIG_O_END, BIG_O_TOP), PALETTE[index], true, `curve${index}`, 'step'));
       sheet.legend(unique.map((name, index) => ({ color: PALETTE[index], text: name })));
       return sheet.result();
     },
@@ -225,7 +225,7 @@ export const CODING: Form[] = [
     'branches (1 to 4 names, main first), commits (up to 14 of {id, branch, text?, merge?, from?}, oldest first; from is the commit a new branch started at, merge the commit merged in). Ids: the commit ids',
     z.strictObject({
       branches: z.array(label).min(1).max(4),
-      commits: z.array(z.strictObject({ id: ident, branch: label, text: z.string().min(1).max(14).optional(), merge: ident.optional(), from: ident.optional() })).min(1).max(14),
+      commits: z.array(z.strictObject({ id: ident, branch: label, text: z.string().min(1).max(20).optional(), merge: ident.optional(), from: ident.optional() })).min(1).max(14),
     }),
     { branches: ['main', 'feature'], commits: [{ id: 'a', branch: 'main' }, { id: 'b', branch: 'main' }, { id: 'c', branch: 'feature', from: 'b', text: 'add form' }, { id: 'd', branch: 'main', merge: 'c', text: 'merge' }] },
     args => {
@@ -305,7 +305,7 @@ export const CODING: Form[] = [
       const rowHeight = Math.min(13, 72 / args.rows.length);
       args.columns.forEach((column, index) => sheet.box(xOf(index), 8, width - 1.5, 11, PALETTE[index % PALETTE.length], column, `h${index}`));
       args.rows.forEach((row, rowIndex) => {
-        sheet.section(`r${rowIndex}`, 'auxiliary', () => {
+        sheet.section(`r${rowIndex}`, 'step', () => {
           row.slice(0, args.columns.length).forEach((value, column) => sheet.box(xOf(column), 15.5 + rowHeight * (rowIndex + 0.5), width - 1.5, rowHeight - 1.5, GREY, value));
         }, row[0]);
       });

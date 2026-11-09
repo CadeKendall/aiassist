@@ -33,7 +33,8 @@ for (const [name, entry] of FORMS) {
 
   test(`${name}: the model is told about it, and wrong arguments draw nothing`, () => {
     assert.ok(INSTRUCTIONS.includes(`"${name}"`));
-    assert.equal(entry.build({ nonsense: true }), undefined);
+    // RAG has no required fields, so it can always be drawn.
+    if (name !== 'rag') assert.equal(entry.build({ nonsense: true }), undefined);
   });
 }
 
@@ -78,6 +79,50 @@ test('a supply curve shifted right keeps its slope instead of being squashed at 
   }
 });
 
+test('a picture written after the first line appears during that line, and replays there too', () => {
+  const stream = new LessonStream();
+  stream.push(`${JSON.stringify({ say: 'Here is how a call pays off.', steps: [] })}\n`);
+  const items = stream.push(`${JSON.stringify({ diagram: { type: 'option_payoff', option: 'call', position: 'long', strike: 100, premium: 5 } })}\n`);
+  const reveal = items.find(item => item.kind === 'reveal');
+  assert.ok(reveal?.kind === 'reveal');
+  assert.deepEqual(reveal.steps.map(step => step.part).sort(), ['backdrop', 'chart', 'payoff'].sort());
+  const [next] = stream.push(`${JSON.stringify({ say: 'Below the strike you lose the premium.', steps: [] })}\n`);
+  assert.ok(next.kind === 'line');
+  assert.deepEqual(next.line.steps.map(step => step.part), ['strike']);
+  assert.ok(stream.lesson()!.lines[0].steps.some(step => step.part === 'payoff'));
+});
+
+test('every step of a long picture has appeared by the fourth line', () => {
+  const stream = new LessonStream();
+  stream.push(`${JSON.stringify({ diagram: { type: 'hash_table', size: 4, entries: Array.from({ length: 10 }, (_, i) => ({ key: `key${i}` })) } })}\n`);
+  const shownBy = [0, 1, 2, 3].flatMap(() => {
+    const [item] = stream.push(`${JSON.stringify({ say: 'Next.', steps: [] })}\n`);
+    return item.kind === 'line' ? item.line.steps.map(step => step.part) : [];
+  });
+  for (let i = 0; i < 10; i++) assert.ok(shownBy.includes(`e${i}`), `e${i}`);
+});
+
+test('small mistakes in a form are repaired instead of losing the whole picture', () => {
+  const built = buildForm({ type: 'git_graph', branches: ['main'], extra: 1, commits: [{ id: 'a', branch: 'main', message: 'first commit', text: 'a very long commit message here' }] });
+  assert.ok(built);
+  const repairedCells = buildForm({ type: 'array', values: ['a value much longer than fourteen characters', 2] });
+  assert.ok(repairedCells);
+});
+
+test('a form that cannot be drawn says why, for the log', () => {
+  const stream = new LessonStream();
+  const [item] = stream.push(`${JSON.stringify({ diagram: { type: 'array' } })}\n`);
+  assert.ok(item?.kind === 'problem' && item.message.startsWith('array: values'), JSON.stringify(item));
+  const [unknown] = stream.push(`${JSON.stringify({ diagram: { type: 'nonsense' } })}\n`);
+  assert.ok(unknown?.kind === 'problem' && unknown.message.includes('unknown'));
+});
+
+test('nothing can be drawn by hand on top of a finished form', () => {
+  const stream = new LessonStream();
+  stream.push(`${JSON.stringify({ diagram: { type: 'array', values: [1, 2] } })}\n`);
+  assert.deepEqual(stream.push(`${JSON.stringify({ figure: { id: 'x', kind: 'text', x: 80, y: 45, color: '#FFFFFF', text: 'over the top' } })}\n`), []);
+});
+
 test('highlighting a stepped item does not also bring on the next one', () => {
   const stream = new LessonStream();
   stream.push(`${JSON.stringify({ diagram: { type: 'call_stack', frames: [{ text: 'a' }, { text: 'b' }] } })}\n`);
@@ -87,7 +132,8 @@ test('highlighting a stepped item does not also bring on the next one', () => {
 });
 
 test('money stays readable at every size', () => {
-  assert.equal(money(0.00918), '$0.0092');
+  assert.equal(money(0.00918), '$0.00918');
+  assert.equal(money(0.0135), '$0.0135');
   assert.equal(money(1250.5), '$1,250.50');
   assert.equal(money(-2500000), '-$2.5M');
 });

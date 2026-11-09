@@ -20,6 +20,18 @@ export function buildForm(value: unknown): LaidOut | undefined {
   }
 }
 
+/** Why a diagram could not be drawn, for the log. */
+export function formProblem(value: unknown): string {
+  const { type, ...args } = (typeof value === 'object' && value !== null ? value : {}) as { type?: unknown };
+  const entry = typeof type === 'string' ? FORMS.get(type) : undefined;
+  if (!entry) return `unknown diagram type: ${String(type).slice(0, 40)}`;
+  try {
+    return entry.explain(args);
+  } catch (error) {
+    return `${entry.name}: ${String(error).slice(0, 120)}`;
+  }
+}
+
 /** What the model is told, built from the forms themselves so the two cannot drift apart. */
 export const FORM_INSTRUCTIONS = Object.entries(PACKS)
   .map(([pack, forms]) => `${pack}:\n${forms.map(entry => `- "${entry.name}": ${entry.doc}`).join('\n')}`)

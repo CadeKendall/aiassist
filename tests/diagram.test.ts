@@ -12,7 +12,7 @@ const axes: Axes = { id: 'chart', kind: 'axes', x: 80, y: 45, width: 120, height
 test('the diagram example shown to Codex is a complete, valid lesson', () => {
   const stream = new LessonStream();
   const items = [...stream.push(DIAGRAM_EXAMPLE), ...stream.end()];
-  assert.deepEqual(items.map(item => item.kind), ['title', 'line', 'figure', 'figure', 'figure', 'figure', 'figure', 'figure', 'figure', 'figure', 'line', 'line']);
+  assert.deepEqual(items.filter(item => item.kind !== 'reveal').map(item => item.kind), ['title', 'line', 'figure', 'figure', 'figure', 'figure', 'figure', 'figure', 'figure', 'figure', 'line', 'line']);
   assert.equal(stream.lesson()?.figures?.length, 8);
   assert.equal(stream.lesson()?.parts.length, 0);
   assert.ok(INSTRUCTIONS.includes(DIAGRAM_EXAMPLE));

@@ -95,11 +95,11 @@ export const LLM: Form[] = [
       let x = 6;
       args.used.forEach((entry, index) => {
         const width = Math.max(0.8, entry.tokens * scale);
-        sheet.section(`s${index}`, 'auxiliary', () => {
+        sheet.section(`s${index}`, 'step', () => {
           sheet.box(x + width / 2, 26, width, 16, PALETTE[index % PALETTE.length]);
           const y = 45 + index * 6;
           sheet.line([30, y], [36, y], PALETTE[index % PALETTE.length]);
-          sheet.beside(36, y, `${clip(entry.text, 24)}: ${count(entry.tokens)} (${percent((entry.tokens / args.limit) * 100)})`, 'right', 2);
+          sheet.beside(36, y, `${clip(entry.text, 40)}: ${count(entry.tokens)} (${percent((entry.tokens / args.limit) * 100)})`, 'right', 2);
         }, entry.text);
         x += width;
       });
@@ -182,13 +182,13 @@ export const LLM: Form[] = [
       const asPercent = (values: number[]) => values.map(value => Math.round(value * 1000) / 10);
       sheet.headline(`Chance of each next word at temperature ${args.temperature}`);
       sheet.add({ id: 'before', kind: 'bars', x: 80, y: 27, width: 150, height: 37, color: BLUE, labels, values: asPercent(base), yLabel: 'Original %' });
-      sheet.add({ id: 'after', kind: 'bars', x: 80, y: 67, width: 150, height: 37, color: AMBER, labels, values: asPercent(withTemperature(base, args.temperature)), yLabel: 'Adjusted %' });
+      sheet.add({ id: 'after', kind: 'bars', x: 80, y: 67, width: 150, height: 37, color: AMBER, labels, values: asPercent(withTemperature(base, args.temperature)), yLabel: 'Adjusted %' }, 'step');
       return sheet.result();
     },
   ),
   form(
     'llm_cost',
-    'requests, input and output (tokens per request), inputPrice and outputPrice (dollars per million tokens), and optionally cachedPercent and cachedPrice. Ids: costs, total',
+    'requests, input and output (tokens per request), inputPrice and outputPrice (dollars per million tokens), and optionally cachedPercent and cachedPrice. Ids: input, cached, output, total',
     z.strictObject({
       requests: z.number().int().positive().max(1e10),
       input: tokenCount,
@@ -202,10 +202,22 @@ export const LLM: Form[] = [
     args => {
       const sheet = new Sheet('cost');
       const costs = requestCosts(args);
-      sheet.headline(`Total ${money(costs.total)} for ${count(args.requests)} requests (${money(costs.total / args.requests)} each)`, 'total');
-      const cached = args.cachedPercent ? [['Cached input', costs.cached] as const] : [];
-      const rows = [['Input', costs.input] as const, ...cached, ['Output', costs.output] as const];
-      sheet.add({ id: 'costs', kind: 'bars', x: 80, y: 49, width: 150, height: 78, color: GREEN, labels: rows.map(row => row[0]), values: rows.map(row => Number(row[1].toPrecision(3))), yLabel: 'Dollars' });
+      const rows = [
+        { id: 'input', text: 'Input', cost: costs.input },
+        ...(args.cachedPercent ? [{ id: 'cached', text: 'Cached input', cost: costs.cached }] : []),
+        { id: 'output', text: 'Output', cost: costs.output },
+      ];
+      const largest = Math.max(...rows.map(row => row.cost), Number.MIN_VALUE);
+      rows.forEach((row, index) => {
+        const y = 28 + index * 20;
+        const width = Math.max(0.8, (row.cost / largest) * 88);
+        sheet.section(row.id, 'step', () => {
+          sheet.text(20, y, row.text);
+          sheet.box(38 + width / 2, y, width, 13, PALETTE[index]);
+          sheet.beside(38 + width, y, money(row.cost), 'right', 2);
+        }, row.text);
+      });
+      sheet.headline(`Total ${money(costs.total)} for ${count(args.requests)} requests (${money(costs.total / args.requests)} each)`, 'total', 'step');
       return sheet.result();
     },
   ),
@@ -251,7 +263,7 @@ export const LLM: Form[] = [
         const query = args.query;
         const closest = [...args.points].sort((a, b) => Math.hypot(a.x - query.x, a.y - query.y) - Math.hypot(b.x - query.x, b.y - query.y)).slice(0, Math.min(NEAREST_SHOWN, Math.ceil(args.points.length / 3)));
         sheet.headline(`Closest to "${query.text}": ${closest.map(point => point.text).join(', ')}`);
-        sheet.section('nearest', 'auxiliary', () => {
+        sheet.section('nearest', 'step', () => {
           for (const point of closest) sheet.line([xOf(query.x), yOf(query.y)], [xOf(point.x), yOf(point.y)], AMBER, { dashed: true });
         }, 'nearest');
         mark(query, 'query', RED, 2);

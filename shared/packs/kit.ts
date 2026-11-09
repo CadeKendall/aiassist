@@ -50,8 +50,8 @@ export function money(value: number): string {
   const size = Math.abs(value);
   if (size >= 1e9) return `${sign}$${trimmed(size / 1e9, 2)}B`;
   if (size >= 1e6) return `${sign}$${trimmed(size / 1e6, 2)}M`;
-  if (size > 0 && size < 0.1) return `${sign}$${Number(size.toPrecision(2))}`;
-  const cents = size < 10000 && !Number.isInteger(size);
+  if (size > 0 && size < 0.1) return `${sign}$${Number(size.toPrecision(3))}`;
+  const cents = size < 10000 && Math.abs(size - Math.round(size)) >= 0.005;
   return `${sign}$${size.toLocaleString('en-US', { minimumFractionDigits: cents ? 2 : 0, maximumFractionDigits: cents ? 2 : 0 })}`;
 }
 
@@ -131,8 +131,8 @@ export class Sheet {
     this.add({ ...(id ? { id } : {}), kind: 'text', x: within(x, BOARD_WIDTH), y: within(y, BOARD_HEIGHT), color: WHITE, text: clip(text, 120), size });
   }
 
-  headline(text: string, id?: string): void {
-    this.add({ ...(id ? { id } : {}), kind: 'text', x: 80, y: HEADLINE_Y, color: WHITE, text: clip(text, HEADLINE_CHARS), size: 'medium', width: HEADLINE_WIDTH });
+  headline(text: string, id?: string, role?: Role): void {
+    this.add({ ...(id ? { id } : {}), kind: 'text', x: 80, y: HEADLINE_Y, color: WHITE, text: clip(text, HEADLINE_CHARS), size: 'medium', width: HEADLINE_WIDTH }, role);
   }
 
   /** Text that starts to one side of a spot, rather than centered on it. */
@@ -173,8 +173,8 @@ export class Sheet {
     return axes;
   }
 
-  plot(axes: Axes, points: readonly (readonly [number, number])[], color: string, smooth = false, id?: string): void {
-    this.add({ ...(id ? { id } : {}), kind: 'plot', axes: axes.id, points: points.map(([x, y]) => [x, y] as [number, number]), color, ...(smooth ? { smooth } : {}) });
+  plot(axes: Axes, points: readonly (readonly [number, number])[], color: string, smooth = false, id?: string, role?: Role): void {
+    this.add({ ...(id ? { id } : {}), kind: 'plot', axes: axes.id, points: points.map(([x, y]) => [x, y] as [number, number]), color, ...(smooth ? { smooth } : {}) }, role);
   }
 
   /** A dashed straight line across a chart, between two points in the chart's own values. */

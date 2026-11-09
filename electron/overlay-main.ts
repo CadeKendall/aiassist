@@ -707,6 +707,7 @@ function play(lesson: OverlayLesson): void {
 }
 
 function receiveItem(item: StreamItem): void {
+  if (item.kind === 'problem') return log(`rejected: ${item.message}`);
   if (item.kind === 'title') {
     overlay?.webContents.send('overlay:stream-title', item.title);
     return log(`lesson title: ${item.title}`);
@@ -728,6 +729,10 @@ function receiveItem(item: StreamItem): void {
   if (item.kind === 'figure') {
     log(`figure: ${item.figure.kind} ${item.figure.id}`);
     overlay?.webContents.send('overlay:stream-figure', item.figure);
+    return;
+  }
+  if (item.kind === 'reveal') {
+    overlay?.webContents.send('overlay:stream-reveal', item.steps);
     return;
   }
   overlay?.webContents.send('overlay:stream-line', item.line);
