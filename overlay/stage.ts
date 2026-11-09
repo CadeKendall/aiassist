@@ -1,8 +1,10 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { rootRadius, tipRadius, type LessonPart, type LessonStep } from '../shared/lesson';
+import type { LessonPart, LessonStep, MaterialName } from '../shared/lesson';
+import { buildPieces } from './geometry';
 
 const FADE_SECONDS = 0.45;
+const GHOST_SECONDS = 0.5;
+const CUT_SECONDS = 0.9;
 const FOV_DEGREES = 26;
 /** Room around the model for labels. */
 const FRAME_MARGIN = 1.32;
@@ -10,106 +12,85 @@ const LABEL_GAP_PX = 14;
 /** How quickly the view moves out to fit parts that arrive later. Higher is faster. */
 const CAMERA_EASE = 3;
 const CAMERA_DIRECTION = new THREE.Vector3(0.28, 0.26, 1).normalize();
+const DEFAULT_GHOST_OPACITY = 0.22;
+const TAU = Math.PI * 2;
 
 type Axis = 'x' | 'y' | 'z';
+const AXIS_VECTORS: Record<Axis, THREE.Vector3> = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
+
+interface Finish {
+  shininess: number;
+  /** How much of the color's own hue is in its highlight. 0 gives a white or grey highlight. */
+  tint: number;
+  specular: number;
+  opacity: number;
+  glow: number;
+}
+
+// Plain shading with no shadows or reflections, which is cheaper than what it replaced.
+const FINISHES: Record<MaterialName, Finish> = {
+  plastic: { shininess: 55, tint: 0, specular: 0.3, opacity: 1, glow: 0 },
+  metal: { shininess: 110, tint: 0.8, specular: 0.85, opacity: 1, glow: 0 },
+  matte: { shininess: 6, tint: 0, specular: 0.06, opacity: 1, glow: 0 },
+  rubber: { shininess: 16, tint: 0, specular: 0.14, opacity: 1, glow: 0 },
+  glass: { shininess: 140, tint: 0, specular: 0.9, opacity: 0.28, glow: 0 },
+  glow: { shininess: 1, tint: 0, specular: 0, opacity: 1, glow: 1 },
+};
+
+interface PieceMesh {
+  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshPhongMaterial> | THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshPhongMaterial>;
+  finish: Finish;
+  baseColor: THREE.Color;
+}
+
+interface Stream {
+  curve: THREE.CatmullRomCurve3;
+  mesh: THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshPhongMaterial>;
+  speed: number;
+  spread: number;
+  offsets: THREE.Vector3[];
+}
 
 interface StagePart {
+  /** Holds position and motion. Children attach here, so they move with it. */
   group: THREE.Group;
-  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+  /** Holds the visible surfaces, which fade without affecting any children. */
+  content: THREE.Group;
+  pieces: PieceMesh[];
+  basePosition: THREE.Vector3;
+  baseRotation: THREE.Euler;
+  localCenter: THREE.Vector3;
   radius: number;
-  baseColor: THREE.Color;
   target: number;
   fade: number;
   highlighted: boolean;
   spin: Partial<Record<Axis, number>>;
+  spun: Record<Axis, number>;
+  slide?: { axis: Axis; distance: number; speed: number };
+  swing?: { axis: Axis; angle: number; speed: number };
+  pulse?: { amount: number; speed: number };
+  follow?: { curve: THREE.CatmullRomCurve3; speed: number; startedAt: number };
+  ghost: number;
+  ghostTarget: number;
+  cut?: { axis: Axis; progress: number; plane: THREE.Plane; target: number };
+  stream?: Stream;
   label?: HTMLElement;
   labelSide: 'above' | 'below';
 }
 
-function gearGeometry(part: Extract<LessonPart, { shape: 'gear' }>): THREE.BufferGeometry {
-  const tip = tipRadius(part.teeth, part.module);
-  const root = rootRadius(part.teeth, part.module);
-  const pitch = (Math.PI * 2) / part.teeth;
-  const at = (radius: number, angle: number) => new THREE.Vector2(Math.cos(angle) * radius, Math.sin(angle) * radius);
-
-  const outline: THREE.Vector2[] = [];
-  for (let tooth = 0; tooth < part.teeth; tooth++) {
-    const center = tooth * pitch;
-    outline.push(
-      at(root, center - pitch * 0.33),
-      at(tip, center - pitch * 0.15),
-      at(tip, center + pitch * 0.15),
-      at(root, center + pitch * 0.33),
-    );
-  }
-  const shape = new THREE.Shape(outline);
-
-  const bore = part.bore ?? root * 0.2;
-  shape.holes.push(new THREE.Path().absarc(0, 0, bore, 0, Math.PI * 2, true));
-
-  // Cut-outs make the rotation easy to see.
-  const spokeRadius = (bore + root) / 2;
-  const cutRadius = (root - bore) * 0.24;
-  const cuts = part.teeth >= 18 ? 5 : 3;
-  for (let cut = 0; cut < cuts; cut++) {
-    const angle = (cut / cuts) * Math.PI * 2;
-    shape.holes.push(
-      new THREE.Path().absarc(Math.cos(angle) * spokeRadius, Math.sin(angle) * spokeRadius, cutRadius, 0, Math.PI * 2, true),
-    );
-  }
-
-  const bevel = Math.min(part.module * 0.12, part.thickness * 0.1);
-  const geometry = new THREE.ExtrudeGeometry(shape, {
-    depth: part.thickness - bevel * 2,
-    bevelEnabled: true,
-    bevelSize: bevel,
-    bevelThickness: bevel,
-    bevelSegments: 1,
-    curveSegments: 20,
+function makeMaterial(name: MaterialName, color: THREE.Color): THREE.MeshPhongMaterial {
+  const finish = FINISHES[name];
+  const specular = new THREE.Color(0xffffff).lerp(color, finish.tint).multiplyScalar(finish.specular);
+  return new THREE.MeshPhongMaterial({
+    color,
+    specular,
+    shininess: finish.shininess,
+    transparent: true,
+    opacity: 0,
+    emissive: color,
+    emissiveIntensity: finish.glow,
+    depthWrite: name !== 'glass',
   });
-  geometry.translate(0, 0, -(part.thickness - bevel * 2) / 2);
-  return geometry;
-}
-
-/** Centered on its origin and pointing along +Y. */
-function arrowGeometry(length: number, radius: number): THREE.BufferGeometry {
-  const headLength = Math.min(radius * 4, length * 0.45);
-  const shaftLength = length - headLength;
-  const shaft = new THREE.CylinderGeometry(radius, radius, shaftLength, 24);
-  shaft.translate(0, (shaftLength - length) / 2, 0);
-  const head = new THREE.ConeGeometry(radius * 2.2, headLength, 24);
-  head.translate(0, (length - headLength) / 2, 0);
-  return mergeGeometries([shaft, head])!;
-}
-
-function buildPart(part: LessonPart): { geometry: THREE.BufferGeometry; radius: number } {
-  switch (part.shape) {
-    case 'gear':
-      return { geometry: gearGeometry(part), radius: tipRadius(part.teeth, part.module) };
-    case 'box':
-      return { geometry: new THREE.BoxGeometry(...part.size), radius: Math.hypot(...part.size) / 2 };
-    case 'cylinder':
-      return {
-        geometry: new THREE.CylinderGeometry(part.radius, part.radius, part.height, 48),
-        radius: Math.hypot(part.radius, part.height / 2),
-      };
-    case 'sphere':
-      return { geometry: new THREE.SphereGeometry(part.radius, 48, 32), radius: part.radius };
-    case 'torus':
-      return { geometry: new THREE.TorusGeometry(part.radius, part.tube, 24, 72), radius: part.radius + part.tube };
-    case 'cone':
-      return {
-        geometry: new THREE.ConeGeometry(part.radius, part.height, 48),
-        radius: Math.hypot(part.radius, part.height / 2),
-      };
-    case 'capsule':
-      return {
-        geometry: new THREE.CapsuleGeometry(part.radius, part.length, 12, 32),
-        radius: part.radius + part.length / 2,
-      };
-    case 'arrow':
-      return { geometry: arrowGeometry(part.length, part.radius), radius: part.length / 2 + part.radius };
-  }
 }
 
 const easeOut = (t: number) => 1 - (1 - t) ** 3;
@@ -121,6 +102,8 @@ export class Stage {
   private readonly root = new THREE.Group();
   private readonly parts = new Map<string, StagePart>();
   private readonly projected = new THREE.Vector3();
+  private readonly scratch = new THREE.Vector3();
+  private readonly matrix = new THREE.Matrix4();
   private readonly resize: ResizeObserver;
   private last = 0;
   private elapsed = 0;
@@ -138,6 +121,7 @@ export class Stage {
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, premultipliedAlpha: true, antialias: true });
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.localClippingEnabled = true;
 
     this.scene.add(this.root);
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 2.1));
@@ -166,41 +150,87 @@ export class Stage {
   }
 
   addPart(part: LessonPart): void {
-    const { geometry, radius } = buildPart(part);
-    const material = new THREE.MeshStandardMaterial({
-      color: part.color,
-      roughness: 0.42,
-      metalness: 0.1,
-      transparent: true,
-      opacity: 0,
-    });
-    const mesh = new THREE.Mesh(geometry, material);
+    let built: ReturnType<typeof buildPieces>;
+    try {
+      built = buildPieces(part);
+    } catch {
+      // Valid numbers can still describe an impossible shape. The rest of the lesson carries on.
+      return;
+    }
+    const parent = part.parent ? this.parts.get(part.parent) : undefined;
     const group = new THREE.Group();
-    group.add(mesh);
     group.position.set(...part.position);
     const [rx = 0, ry = 0, rz = 0] = part.rotation ?? [];
     group.rotation.set(THREE.MathUtils.degToRad(rx), THREE.MathUtils.degToRad(ry), THREE.MathUtils.degToRad(rz));
-    group.visible = false;
-    this.root.add(group);
+    (parent?.group ?? this.root).add(group);
+    const content = new THREE.Group();
+    content.visible = false;
+    group.add(content);
+
+    const pieces: PieceMesh[] = built.map(piece => {
+      const color = new THREE.Color(piece.color);
+      const mesh = new THREE.Mesh(piece.geometry, makeMaterial(piece.material, color));
+      if (piece.material === 'glass') mesh.renderOrder = 1;
+      content.add(mesh);
+      return { mesh, finish: FINISHES[piece.material], baseColor: color };
+    });
+
+    const stream = part.shape === 'stream' ? this.buildStream(part, content, pieces) : undefined;
+    const box = new THREE.Box3();
+    if (stream) for (const point of part.shape === 'stream' ? part.path : []) box.expandByPoint(new THREE.Vector3(...point));
+    else for (const piece of pieces) box.union(new THREE.Box3().setFromBufferAttribute(piece.mesh.geometry.getAttribute('position') as THREE.BufferAttribute));
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
 
     this.parts.set(part.id, {
       group,
-      mesh,
-      radius,
-      baseColor: new THREE.Color(part.color),
+      content,
+      pieces,
+      basePosition: group.position.clone(),
+      baseRotation: group.rotation.clone(),
+      localCenter: sphere.center,
+      radius: sphere.radius,
       target: 0,
       fade: 0,
       highlighted: false,
       spin: {},
+      spun: { x: 0, y: 0, z: 0 },
+      ghost: 1,
+      ghostTarget: 1,
+      stream,
       labelSide: 'above',
     });
-    const centre = new THREE.Vector3(...part.position);
-    this.bounds.union(new THREE.Box3().setFromCenterAndSize(centre, new THREE.Vector3(radius, radius, radius).multiplyScalar(2)));
 
-    const sphere = this.bounds.getBoundingSphere(new THREE.Sphere());
-    this.targetCenter.copy(sphere.center).negate();
-    this.targetDistance = (sphere.radius * FRAME_MARGIN) / Math.sin(THREE.MathUtils.degToRad(FOV_DEGREES / 2));
-    this.viewRadius = sphere.radius;
+    this.extendBounds(group, sphere);
+  }
+
+  private buildStream(part: Extract<LessonPart, { shape: 'stream' }>, content: THREE.Group, pieces: PieceMesh[]): Stream {
+    const color = new THREE.Color(part.color);
+    const mesh = new THREE.InstancedMesh(new THREE.SphereGeometry(part.size, 8, 6), makeMaterial(part.material ?? 'glow', color), part.count);
+    mesh.frustumCulled = false;
+    content.add(mesh);
+    pieces.push({ mesh, finish: FINISHES[part.material ?? 'glow'], baseColor: color });
+    const spread = part.spread ?? 0;
+    // Evenly scattered without randomness, so a replay looks the same.
+    const offsets = Array.from({ length: part.count }, (_, i) => {
+      const angle = i * 2.399963;
+      const distance = Math.sqrt((i + 0.5) / part.count) * spread;
+      return new THREE.Vector3(Math.cos(angle) * distance, Math.sin(angle) * distance, Math.sin(angle * 1.7) * distance);
+    });
+    return { curve: new THREE.CatmullRomCurve3(part.path.map(point => new THREE.Vector3(...point))), mesh, speed: part.speed, spread, offsets };
+  }
+
+  /** Grows the framed area to include this part, wherever its parents have put it. */
+  private extendBounds(group: THREE.Group, sphere: THREE.Sphere): void {
+    const center = sphere.center.clone();
+    for (let node: THREE.Object3D | null = group; node && node !== this.root; node = node.parent) {
+      node.updateMatrix();
+      center.applyMatrix4(node.matrix);
+    }
+    this.bounds.union(new THREE.Box3().setFromCenterAndSize(center, new THREE.Vector3(1, 1, 1).multiplyScalar(sphere.radius * 2)));
+    const overall = this.bounds.getBoundingSphere(new THREE.Sphere());
+    this.targetCenter.copy(overall.center).negate();
+    this.targetDistance = (overall.radius * FRAME_MARGIN) / Math.sin(THREE.MathUtils.degToRad(FOV_DEGREES / 2));
+    this.viewRadius = overall.radius;
     // The first part sets the view at once. Later ones move it gently.
     if (this.distance === 0) this.settle();
   }
@@ -226,13 +256,41 @@ export class Stage {
     switch (step.op) {
       case 'show':
         part.target = 1;
-        part.group.visible = true;
+        part.content.visible = true;
         break;
       case 'hide':
         part.target = 0;
         break;
       case 'spin':
         part.spin[step.axis ?? 'z'] = step.speed;
+        break;
+      case 'slide':
+        part.slide = { axis: step.axis, distance: step.distance, speed: step.speed };
+        break;
+      case 'swing':
+        part.swing = { axis: step.axis, angle: THREE.MathUtils.degToRad(step.angle), speed: step.speed };
+        break;
+      case 'pulse':
+        part.pulse = { amount: step.amount, speed: step.speed };
+        break;
+      case 'follow':
+        part.follow = { curve: new THREE.CatmullRomCurve3(step.path.map(point => new THREE.Vector3(...point))), speed: step.speed, startedAt: this.elapsed };
+        break;
+      case 'stop':
+        part.spin = {};
+        part.slide = part.swing = part.pulse = part.follow = undefined;
+        break;
+      case 'ghost':
+        part.ghostTarget = step.opacity ?? DEFAULT_GHOST_OPACITY;
+        break;
+      case 'solid':
+        part.ghostTarget = 1;
+        break;
+      case 'cut':
+        this.startCut(part, step.axis ?? 'z');
+        break;
+      case 'uncut':
+        if (part.cut) part.cut.target = 0;
         break;
       case 'highlight':
         part.highlighted = true;
@@ -253,7 +311,18 @@ export class Stage {
     }
   }
 
-  /** Fades everything out. Spins keep running so nothing visibly stops first. */
+  private startCut(part: StagePart, axis: Axis): void {
+    const plane = part.cut?.plane ?? new THREE.Plane();
+    part.cut = { axis, plane, progress: part.cut?.progress ?? 0, target: 1 };
+    for (const piece of part.pieces) {
+      // The inside of the shell has to be drawn once the front is sliced away.
+      piece.mesh.material.side = THREE.DoubleSide;
+      piece.mesh.material.clippingPlanes = [plane];
+      piece.mesh.material.needsUpdate = true;
+    }
+  }
+
+  /** Fades everything out. Motion keeps running so nothing visibly stops first. */
   fadeAll(): void {
     for (const part of this.parts.values()) {
       part.target = 0;
@@ -277,32 +346,76 @@ export class Stage {
     // A slow drift, so the model reads as floating.
     this.scene.rotation.y = Math.sin(this.elapsed * 0.45) * 0.07;
     this.scene.rotation.x = Math.sin(this.elapsed * 0.33) * 0.03;
-    this.scene.updateMatrixWorld();
+
+    for (const part of this.parts.values()) this.movePart(part, dt);
+    this.scene.updateMatrixWorld(true);
 
     const pulse = 0.34 + 0.12 * Math.sin(this.elapsed * 4);
     for (const part of this.parts.values()) this.updatePart(part, dt, pulse);
     this.renderer.render(this.scene, this.camera);
   }
 
+  private movePart(part: StagePart, dt: number): void {
+    const t = this.elapsed;
+    part.group.position.copy(part.basePosition);
+    if (part.follow) {
+      const lap = ((t - part.follow.startedAt) * part.follow.speed) % 1;
+      part.follow.curve.getPointAt(lap, part.group.position);
+    }
+    if (part.slide) part.group.position[part.slide.axis] += Math.sin(t * part.slide.speed * TAU) * part.slide.distance;
+
+    for (const axis of ['x', 'y', 'z'] as const) {
+      part.spun[axis] += (part.spin[axis] ?? 0) * dt;
+      part.group.rotation[axis] = part.baseRotation[axis] + part.spun[axis];
+    }
+    if (part.swing) part.group.rotation[part.swing.axis] += Math.sin(t * part.swing.speed * TAU) * part.swing.angle;
+  }
+
   private updatePart(part: StagePart, dt: number, pulse: number): void {
     const step = dt / FADE_SECONDS;
     part.fade = part.target > part.fade ? Math.min(part.target, part.fade + step) : Math.max(part.target, part.fade - step);
+    const ghostStep = dt / GHOST_SECONDS;
+    part.ghost += Math.sign(part.ghostTarget - part.ghost) * Math.min(Math.abs(part.ghostTarget - part.ghost), ghostStep);
     const eased = easeOut(part.fade);
-    part.mesh.material.opacity = eased;
-    part.group.scale.setScalar(0.9 + 0.1 * eased);
-    part.group.visible = part.fade > 0;
+    const beat = part.pulse ? 1 + part.pulse.amount * (0.5 + 0.5 * Math.sin(this.elapsed * part.pulse.speed * TAU)) : 1;
+    part.content.scale.setScalar((0.9 + 0.1 * eased) * beat);
+    part.content.visible = part.fade > 0;
+    if (!part.content.visible) return part.label && this.placeLabel(part);
 
-    for (const axis of ['x', 'y', 'z'] as const) part.group.rotation[axis] += (part.spin[axis] ?? 0) * dt;
-
-    part.mesh.material.emissive.copy(part.baseColor);
-    part.mesh.material.emissiveIntensity = part.highlighted ? pulse : 0;
-
+    for (const piece of part.pieces) {
+      piece.mesh.material.opacity = eased * piece.finish.opacity * part.ghost;
+      piece.mesh.material.emissiveIntensity = piece.finish.glow + (part.highlighted ? pulse : 0);
+    }
+    if (part.cut) this.updateCut(part, dt);
+    if (part.stream) this.updateStream(part.stream);
     if (part.label) this.placeLabel(part);
+  }
+
+  private updateCut(part: StagePart, dt: number): void {
+    const cut = part.cut!;
+    const step = dt / CUT_SECONDS;
+    cut.progress += Math.sign(cut.target - cut.progress) * Math.min(Math.abs(cut.target - cut.progress), step);
+    // The cut sweeps from outside the part to its center, removing the side facing that axis.
+    const normal = this.scratch.copy(AXIS_VECTORS[cut.axis]).applyQuaternion(this.scene.quaternion).clone();
+    const offset = part.radius * (1 - easeOut(cut.progress)) * 1.05;
+    const point = part.localCenter.clone().applyMatrix4(part.group.matrixWorld).addScaledVector(normal, offset);
+    cut.plane.setFromNormalAndCoplanarPoint(normal.negate(), point);
+  }
+
+  private updateStream(stream: Stream): void {
+    const count = stream.offsets.length;
+    for (let i = 0; i < count; i++) {
+      const lap = (this.elapsed * stream.speed + i / count) % 1;
+      stream.curve.getPointAt(lap, this.scratch).add(stream.offsets[i]);
+      this.matrix.makeTranslation(this.scratch.x, this.scratch.y, this.scratch.z);
+      stream.mesh.setMatrixAt(i, this.matrix);
+    }
+    stream.mesh.instanceMatrix.needsUpdate = true;
   }
 
   private placeLabel(part: StagePart): void {
     const canvas = this.renderer.domElement;
-    part.group.getWorldPosition(this.projected);
+    this.projected.copy(part.localCenter).applyMatrix4(part.group.matrixWorld);
     const direction = part.labelSide === 'above' ? 1 : -1;
     this.projected.y += part.radius * direction;
     this.projected.project(this.camera);
@@ -327,8 +440,10 @@ export class Stage {
 
   clear(): void {
     for (const part of this.parts.values()) {
-      part.mesh.geometry.dispose();
-      part.mesh.material.dispose();
+      for (const piece of part.pieces) {
+        piece.mesh.geometry.dispose();
+        piece.mesh.material.dispose();
+      }
       part.label?.remove();
     }
     this.parts.clear();

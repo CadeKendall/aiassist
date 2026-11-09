@@ -3,6 +3,7 @@ import type { LessonLine, OverlayLesson } from '../shared/lesson';
 import { Narrator } from './narrator';
 import { Stage } from './stage';
 import { Board } from './board';
+import 'katex/dist/katex.min.css';
 
 declare global {
   interface Window {

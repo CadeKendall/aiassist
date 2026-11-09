@@ -70,6 +70,44 @@ export function linkPath(from: Node, to: Node, bow = 0): { start: Point; end: Po
   return { start: startClear, end: endClear, control };
 }
 
+const LINK_SAMPLES = 32;
+const LINK_CLEARANCE = 1.5;
+const BOW_STEP = 6;
+const MAX_BOW = 72;
+
+/** Whether an arrow crosses one of these shapes, or leaves the board. */
+export function linkHits(route: { start: Point; end: Point; control?: Point }, others: readonly Node[], boardWidth: number, boardHeight: number): boolean {
+  const { start, end, control } = route;
+  const bend = control ?? [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2];
+  for (let i = 0; i <= LINK_SAMPLES; i++) {
+    const t = i / LINK_SAMPLES;
+    const [x, y] = [0, 1].map(axis => (1 - t) ** 2 * start[axis] + 2 * (1 - t) * t * bend[axis] + t ** 2 * end[axis]);
+    if (x < 0 || x > boardWidth || y < 0 || y > boardHeight) return true;
+    for (const other of others) {
+      const halfWidth = (other.kind === 'box' ? other.width / 2 : other.rx) + LINK_CLEARANCE;
+      const halfHeight = (other.kind === 'box' ? other.height / 2 : other.ry) + LINK_CLEARANCE;
+      if (Math.abs(x - other.x) < halfWidth && Math.abs(y - other.y) < halfHeight) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The gentlest bend that takes an arrow around the other shapes. Returns the bend it was
+ * given if it is already clear, or if nothing is.
+ */
+export function clearBow(from: Node, to: Node, others: readonly Node[], boardWidth: number, boardHeight: number, preferred = 0): number {
+  const clear = (bow: number) => {
+    const route = linkPath(from, to, bow);
+    return route !== undefined && !linkHits(route, others, boardWidth, boardHeight);
+  };
+  if (clear(preferred)) return preferred;
+  for (let size = BOW_STEP; size <= MAX_BOW; size += BOW_STEP) {
+    for (const bow of [preferred + size, preferred - size]) if (clear(bow)) return bow;
+  }
+  return preferred;
+}
+
 /** Where an arrow's text goes: beside the line, on the outside of any bend, so the arrow stays visible. */
 export function linkTextCenter(start: Point, end: Point, control: Point | undefined, width: number, height: number): Point {
   const middle: Point = control

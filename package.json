@@ -17,6 +17,7 @@
     "test:live": "tsx scripts/live-smoke.ts"
   },
   "dependencies": {
+    "katex": "0.16.22",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "three": "0.187.0",

@@ -69,7 +69,7 @@ test('a part cannot run code or smuggle extra fields', () => {
 test('limits stop a runaway reply', () => {
   const stream = new LessonStream();
   let parts = 0;
-  for (let i = 0; i < 120; i++) parts += stream.push(`${part(`p${i}`)}\n`).length;
+  for (let i = 0; i < 120; i++) parts += stream.push(`${part(`p${i}`, { position: [i - 60, 0, 0] })}\n`).length;
   assert.equal(parts, 100);
   let lines = 0;
   for (let i = 0; i < 70; i++) lines += stream.push('{"say":"Hi.","steps":[]}\n').length;

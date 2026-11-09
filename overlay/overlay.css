@@ -259,3 +259,14 @@ body {
     animation: none !important;
   }
 }
+
+#board .equation {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+}
+
+#board .equation .katex-display {
+  margin: 0;
+}

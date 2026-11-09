@@ -14,6 +14,7 @@ Timing on this machine (Iris Xe), first question after launch: Whisper about 3 s
 - `electron/overlay-main.ts`: main process, windows, hotkeys, capture, tray.
 - `electron/lesson-assistant.ts`: Codex app-server over stdio, and the instructions Codex gets.
 - `shared/lesson.ts`, `shared/lesson-stream.ts`: the lesson format, checked one piece at a time as it is written. Lessons are data; nothing in them is executed.
+- `overlay/geometry.ts`: turns parts into surfaces, including the library of ready-made components. `shared/blob.ts` builds organic shapes. `shared/layout.ts` positions diagrams. `shared/model-repair.ts` fixes common mistakes as each piece arrives.
 - `overlay/stage.ts` (Three.js), `overlay/board.ts` and `shared/diagram.ts` (2D SVG), `overlay/narrator.ts` (speech), `overlay/main.ts` (plays the lesson).
 - `electron/whisper.ts`: local speech recognition, downloaded on first use into `%APPDATA%\aiassist-overlay\whisper`.
 
@@ -23,18 +24,23 @@ Timing on this machine (Iris Xe), first question after launch: Whisper about 3 s
 - The microphone is on only while the talk keys are held.
 - A picture of the screen is sent only with a question, and Ctrl+Alt+S turns that off.
 
+## Model and diagram quality
+The model writes short descriptions, and code does the drawing. A new library part goes in `COMPONENTS` in `overlay/geometry.ts`, `COMPONENT_TYPES` in `shared/lesson.ts`, and the part list in the instructions. Materials are plain shaded finishes on purpose: the user ruled out realistic lighting, shadows and reflections as too much computation.
+
 ## Testing
 `npm run build:overlay`, then `npm test`. `scripts/check-overlay.ps1 -OutDir <existing folder>` checks click-through, focus and capture exclusion.
 
 The user is often using this computer, sometimes in a lecture. So tests should not take over the keyboard or mouse, and should run muted:
+- Setting any `OVERLAY_` variable makes a separate copy with its own data and no single-instance lock, so a test cannot disturb a running overlay. Stop only the process you started.
 - `OVERLAY_MUTED=1` silences speech. `OVERLAY_LOG=1` logs to stdout. `OVERLAY_EXIT_AFTER_MS` ends the run.
 - `OVERLAY_VOICE_FILE` runs a WAV through Whisper as if spoken. `OVERLAY_QUESTION` asks a typed question at startup.
 - `OVERLAY_SCREEN_FILE` replaces the screen with a made-up image. **Use it for every live run**, or a test sends the real desktop to Codex.
 - `OVERLAY_LESSON_FILE` plays a saved lesson without Codex. `OVERLAY_SHOW_IN_CAPTURE=1` makes the overlay visible to screenshots.
 
 ## Not done or not verified
-- Multiple monitors and fullscreen apps. The overlay only draws on the primary display.
-- Recovery if the keyboard hook silently dies. HeyClicky has a watchdog for this.
+- Multiple monitors: the overlay appears on the screen under the mouse, but this machine has one screen, so that has never been seen working.
+- Fullscreen apps: lessons are lifted back on top every 1.5 s. Tested against a small always-on-top window, not a real fullscreen app. Exclusive-mode games will still cover it.
 - Not tested with real key presses or sound: Ctrl+Alt+M, Ctrl+Alt+S, real speech timing, and interrupting a lesson while it is being written.
-- Long sessions: every screen picture stays in the conversation, which may slow answers.
+- Keyboard hook recovery: reinstalling is tested, but the case where the hook cannot see the talk keys being released (going by key repeat instead) has not been exercised.
+- Long sessions beyond 16 questions. Over 16 questions with a screen picture each, the first line stayed at 3 to 5 s with no upward trend.
 - It runs from this folder, so moving the folder breaks the shortcut. Run `scripts/install-windows.ps1` again afterward. There is no packaged installer.

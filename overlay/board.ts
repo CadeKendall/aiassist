@@ -1,3 +1,5 @@
+import katex from 'katex';
+import { clearBow } from '../shared/diagram';
 import { BOARD_HEIGHT, BOARD_WIDTH, type LessonFigure, type LessonStep } from '../shared/lesson';
 import { arrowHead, chartFrame, dataToBoard, formatTick, linkPath, linkTextCenter, niceTicks, pathThrough, readableColor, wrapText, type Axes, type Node, type Point } from '../shared/diagram';
 
@@ -75,6 +77,12 @@ export class Board {
   apply(step: LessonStep): void {
     const drawn = this.figures.get(step.part);
     if (!drawn) return;
+    if (drawn.figure.kind === 'group') {
+      // A label belongs on one thing, and the first member is the group's heading.
+      const members = step.op === 'label' ? drawn.figure.members.slice(0, 1) : drawn.figure.members;
+      for (const member of members) this.apply({ ...step, part: member });
+      return;
+    }
     switch (step.op) {
       case 'show':
         drawn.group.classList.add('shown');
@@ -149,7 +157,27 @@ export class Board {
       case 'bars':
         this.buildBars(figure, group);
         break;
+      case 'equation':
+        this.buildEquation(figure, group);
+        break;
+      case 'group':
+        break;
     }
+  }
+
+  private buildEquation(figure: Extract<LessonFigure, { kind: 'equation' }>, group: SVGGElement): void {
+    const height = 30;
+    const holder = svg('foreignObject', { x: 0, y: figure.y - height / 2, width: BOARD_WIDTH, height });
+    // Centered on the figure's x, by padding the block toward it.
+    const box = document.createElement('div');
+    box.className = 'equation';
+    box.style.fontSize = `${FONT[figure.size ?? 'large'] * 1.15}px`;
+    box.style.width = `${figure.x * 2}px`;
+    box.style.height = `${height}px`;
+    // With trust left off, KaTeX refuses links and raw HTML, so the text can only produce maths.
+    katex.render(figure.tex, box, { throwOnError: false, displayMode: true, trust: false, strict: 'ignore' });
+    holder.appendChild(box);
+    group.appendChild(holder);
   }
 
   private addFittedText(group: SVGGElement, content: string, x: number, y: number, width: number, height: number): void {
@@ -171,9 +199,10 @@ export class Board {
     const from = this.figures.get(figure.from)?.figure as Node | undefined;
     const to = this.figures.get(figure.to)?.figure as Node | undefined;
     if (!from || !to) return;
-    const bow = this.linkPairs.has(`${figure.to}>${figure.from}`) ? RETURN_ARROW_BOW : 0;
+    const preferred = this.linkPairs.has(`${figure.to}>${figure.from}`) ? RETURN_ARROW_BOW : 0;
     this.linkPairs.add(`${figure.from}>${figure.to}`);
-    const route = linkPath(from, to, bow);
+    const others = [...this.figures.values()].map(entry => entry.figure).filter((other): other is Extract<LessonFigure, { kind: 'box' | 'ellipse' }> => (other.kind === 'box' || other.kind === 'ellipse') && other.id !== from.id && other.id !== to.id);
+    const route = linkPath(from, to, clearBow(from, to, others, BOARD_WIDTH, BOARD_HEIGHT, preferred));
     if (!route) return;
     const { start, end, control } = route;
     this.addStroke(group, control ? `M${start.join(' ')}Q${control.join(' ')} ${end.join(' ')}` : pathThrough([start, end]));

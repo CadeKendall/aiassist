@@ -1,8 +1,11 @@
-import { figureProblem, figureSchema, lineSchema, partSchema, rootRadius, validateOverlayLesson, type LessonFigure, type LessonLine, type LessonPart, type OverlayLesson } from './lesson';
+import { layOut, type Role } from './layout';
+import { isDuplicate, repairFigure, repairPart } from './model-repair';
+import { diagramSchema, figureProblem, figureSchema, lineSchema, partSchema, rootRadius, validateOverlayLesson, type LessonFigure, type LessonLine, type LessonPart, type OverlayLesson } from './lesson';
 
 const MAX_PARTS = 100;
 const MAX_FIGURES = 100;
 const MAX_LINES = 60;
+const MAX_STEPS = 40;
 const MAX_TITLE = 120;
 
 export type StreamItem =
@@ -25,6 +28,11 @@ export class LessonStream {
   private readonly figures = new Map<string, LessonFigure>();
   private readonly lines: LessonLine[] = [];
   private readonly ids = new Set<string>();
+  /** Pieces no line has revealed yet, and how many lines have gone by without one doing so. */
+  private readonly unrevealed = new Map<string, number>();
+  private readonly shown = new Set<string>();
+  /** Arrows laid out for you, which appear once both of their ends have. */
+  private readonly autoLinks: { id: string; from: string; to: string }[] = [];
 
   get lineCount(): number {
     return this.lines.length;
@@ -72,6 +80,7 @@ export class LessonStream {
     if (typeof record.say === 'string') return this.readLine(record);
     if ('part' in record) return this.readPart(record.part);
     if ('figure' in record) return this.readFigure(record.figure);
+    if ('diagram' in record) return this.readDiagram(record.diagram);
     if (typeof record.title === 'string' && !this.title) {
       this.title = record.title.trim().slice(0, MAX_TITLE);
       return this.title ? [{ kind: 'title', title: this.title }] : [];
@@ -83,22 +92,68 @@ export class LessonStream {
     const parsed = partSchema.safeParse(value);
     // A model and a diagram would land on top of each other, so the first one written wins.
     if (!parsed.success || this.parts.length >= MAX_PARTS || this.figures.size > 0) return [];
-    const part = parsed.data;
+    if (parsed.data.parent && !this.ids.has(parsed.data.parent)) return [];
+    if (isDuplicate(parsed.data, this.parts)) return [];
+    const part = repairPart(parsed.data, this.parts);
     if (this.ids.has(part.id)) return [];
     if (part.shape === 'gear' && part.bore !== undefined && part.bore >= rootRadius(part.teeth, part.module)) return [];
     this.ids.add(part.id);
     this.parts.push(part);
+    this.unrevealed.set(part.id, 0);
     return [{ kind: 'part', part }];
   }
 
   private readFigure(value: unknown): StreamItem[] {
     const parsed = figureSchema.safeParse(value);
     if (!parsed.success || this.figures.size >= MAX_FIGURES || this.parts.length > 0) return [];
-    const figure = parsed.data;
-    if (this.ids.has(figure.id) || figureProblem(figure, this.figures)) return [];
+    return this.addFigure(parsed.data);
+  }
+
+  private addFigure(given: LessonFigure, role?: Role): StreamItem[] {
+    if (this.ids.has(given.id) || figureProblem(given, this.figures)) return [];
+    const figure = role ? given : repairFigure(given, this.figures.values());
     this.ids.add(figure.id);
     this.figures.set(figure.id, figure);
+    if (role === 'auxiliary') this.unrevealed.set(figure.id, 1);
+    if (!role) this.unrevealed.set(figure.id, 0);
+    if (role === 'link' && figure.kind === 'link') this.autoLinks.push({ id: figure.id, from: figure.from, to: figure.to });
     return [{ kind: 'figure', figure }];
+  }
+
+  private readDiagram(value: unknown): StreamItem[] {
+    const parsed = diagramSchema.safeParse(value);
+    if (!parsed.success || this.parts.length > 0) return [];
+    const { figures, roles } = layOut(parsed.data);
+    return figures.flatMap(figure => (this.figures.size < MAX_FIGURES ? this.addFigure(figure, roles.get(figure.id) ?? 'node') : []));
+  }
+
+  /** Lessons forget to reveal things. This reveals them, without undoing a deliberate later reveal. */
+  private withReveals(steps: LessonLine['steps']): LessonLine['steps'] {
+    const added: LessonLine['steps'] = [];
+    const reveal = (part: string) => {
+      if (this.shown.has(part)) return;
+      this.shown.add(part);
+      this.unrevealed.delete(part);
+      added.push({ op: 'show', part });
+    };
+    const keepsHidden = new Set(['hide', 'unhighlight', 'unlabel', 'stop', 'solid', 'uncut']);
+    for (const step of steps) {
+      if (step.op === 'show') {
+        this.shown.add(step.part);
+        this.unrevealed.delete(step.part);
+      } else if (!keepsHidden.has(step.op)) {
+        reveal(step.part);
+      }
+    }
+    // Written at least one line ago and still not revealed, so it was forgotten.
+    for (const [part, age] of this.unrevealed) {
+      if (age >= 1) reveal(part);
+      else this.unrevealed.set(part, age + 1);
+    }
+    for (const link of this.autoLinks) {
+      if (this.shown.has(link.from) && this.shown.has(link.to)) reveal(link.id);
+    }
+    return [...added, ...steps].slice(0, MAX_STEPS);
   }
 
   private readLine(record: Record<string, unknown>): StreamItem[] {
@@ -110,6 +165,7 @@ export class LessonStream {
     const parsed = lineSchema.safeParse({ say: record.say, steps });
     const line = parsed.success ? parsed.data : lineSchema.safeParse({ say: record.say, steps: [] }).data;
     if (!line) return [];
+    line.steps = this.withReveals(line.steps);
     this.lines.push(line);
     return [{ kind: 'line', line }];
   }

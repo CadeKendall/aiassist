@@ -10,13 +10,34 @@ const vec3 = z.tuple([coordinate, coordinate, coordinate]);
 const positive = finite.positive().max(100);
 const color = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 
+const axis = z.enum(['x', 'y', 'z']);
+export const materialSchema = z.enum(['plastic', 'metal', 'matte', 'rubber', 'glass', 'glow']);
+const path3d = z.array(vec3).min(2).max(60);
+const point2d = z.tuple([coordinate, coordinate]);
+const outline = z.array(point2d).min(3).max(120);
+
 const placement = {
   id,
   color,
   position: vec3,
   /** Degrees, applied X then Y then Z. */
   rotation: vec3.optional(),
+  material: materialSchema.optional(),
+  /** An earlier part this one is attached to. Its position is then relative, and it moves with it. */
+  parent: id.optional(),
+  /** Copies in a line, each one step further along. */
+  repeat: z.strictObject({ count: z.number().int().min(2).max(60), step: vec3 }).optional(),
+  /** Copies evenly around a circle centered on the part. */
+  around: z.strictObject({ count: z.number().int().min(2).max(120), radius: finite.min(0).max(100), axis }).optional(),
+  /** Adds a mirror image across this axis. */
+  mirror: axis.optional(),
 };
+
+/** Ready-made parts drawn in code, so one short line gets a detailed model. */
+export const COMPONENT_TYPES = [
+  'wheel', 'piston', 'casing', 'turbine', 'fan', 'bearing', 'pulley', 'bolt', 'battery', 'resistor', 'capacitor',
+  'bulb', 'magnet', 'coil', 'dna', 'atom', 'cell', 'neuron', 'heart', 'lens', 'person',
+] as const;
 
 export const partSchema = z.discriminatedUnion('shape', [
   z.strictObject({
@@ -35,6 +56,30 @@ export const partSchema = z.discriminatedUnion('shape', [
   z.strictObject({ ...placement, shape: z.literal('cone'), radius: positive, height: positive }),
   z.strictObject({ ...placement, shape: z.literal('capsule'), radius: positive, length: positive }),
   z.strictObject({ ...placement, shape: z.literal('arrow'), length: positive, radius: positive }),
+  /** A profile of [radius, y] points, spun around Y. */
+  z.strictObject({ ...placement, shape: z.literal('lathe'), profile: z.array(z.tuple([finite.min(0).max(100), coordinate])).min(2).max(60) }),
+  /** A round pipe along a smooth path. */
+  z.strictObject({ ...placement, shape: z.literal('tube'), path: path3d, radius: positive, closed: z.boolean().optional() }),
+  z.strictObject({ ...placement, shape: z.literal('spring'), radius: positive, wire: positive, coils: finite.min(1).max(40), length: positive }),
+  /** A flat outline in X and Y, given thickness along Z. */
+  z.strictObject({ ...placement, shape: z.literal('extrude'), outline, depth: positive, holes: z.array(outline).max(12).optional() }),
+  /** Smoothly blended balls [x, y, z, radius] and tapered sticks [x1, y1, z1, r1, x2, y2, z2, r2]. */
+  z.strictObject({
+    ...placement,
+    shape: z.literal('blob'),
+    balls: z.array(z.tuple([coordinate, coordinate, coordinate, positive])).min(1).max(24),
+    sticks: z.array(z.tuple([coordinate, coordinate, coordinate, positive, coordinate, coordinate, coordinate, positive])).max(24).optional(),
+  }),
+  z.strictObject({ ...placement, shape: z.literal('component'), type: z.enum(COMPONENT_TYPES), size: positive, count: z.number().int().min(2).max(60).optional() }),
+  /** Atoms ["C", x, y, z] and bonds [firstIndex, secondIndex]. */
+  z.strictObject({
+    ...placement,
+    shape: z.literal('molecule'),
+    atoms: z.array(z.tuple([z.string().regex(/^[A-Z][a-z]?$/), coordinate, coordinate, coordinate])).min(1).max(60),
+    bonds: z.array(z.tuple([z.number().int().min(0), z.number().int().min(0)])).max(80).optional(),
+  }),
+  /** Particles flowing along a path, such as air, blood or current. */
+  z.strictObject({ ...placement, shape: z.literal('stream'), path: path3d, count: z.number().int().min(1).max(200), size: positive, speed: finite.min(0).max(5), spread: finite.min(0).max(50).optional() }),
 ]);
 
 // A 2D lesson draws on a board this many units across, with y going down.
@@ -76,6 +121,9 @@ export const figureSchema = z.discriminatedUnion('kind', [
     xLabel: figureText.optional(),
     yLabel: figureText.optional(),
   }),
+  z.strictObject({ id, color: color.optional(), kind: z.literal('equation'), x: boardX, y: boardY, tex: z.string().min(1).max(240), size: z.enum(['small', 'medium', 'large']).optional() }),
+  /** Several figures that appear and are highlighted as one. */
+  z.strictObject({ id, kind: z.literal('group'), members: z.array(id).min(1).max(30) }),
   z.strictObject({ id, color, kind: z.literal('plot'), axes: id, points: z.array(z.tuple([value, value])).min(2).max(200), smooth: z.boolean().optional() }),
   z.strictObject({
     id,
@@ -88,6 +136,21 @@ export const figureSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+const nodeId = z.string().regex(/^[a-zA-Z0-9_]{1,24}$/);
+const diagramNode = z.strictObject({ id: nodeId, text: figureText, color: color.optional(), date: z.string().min(1).max(24).optional() });
+const diagramEdge = z.strictObject({ from: nodeId, to: nodeId, text: figureText.optional() });
+
+/** What is connected to what. The app works out where everything goes. */
+export const diagramSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.enum(['flow', 'tree', 'cycle', 'timeline']), nodes: z.array(diagramNode).min(1).max(24), edges: z.array(diagramEdge).max(40).optional() }),
+  z.strictObject({
+    type: z.literal('compare'),
+    columns: z.array(z.strictObject({ id: nodeId, text: figureText, color: color.optional(), items: z.array(z.string().min(1).max(60)).min(1).max(8) })).min(2).max(4),
+  }),
+]);
+
+const motionSpeed = finite.min(0).max(10);
+
 const stepSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('show'), part: id }),
   z.strictObject({ op: z.literal('hide'), part: id }),
@@ -98,6 +161,17 @@ const stepSchema = z.discriminatedUnion('op', [
     /** Radians per second. 0 stops the part. */
     speed: finite.min(-30).max(30),
   }),
+  z.strictObject({ op: z.literal('slide'), part: id, axis, distance: finite.min(0).max(50), speed: motionSpeed }),
+  z.strictObject({ op: z.literal('swing'), part: id, axis, angle: finite.min(0).max(180), speed: motionSpeed }),
+  z.strictObject({ op: z.literal('pulse'), part: id, amount: finite.min(0).max(1), speed: motionSpeed }),
+  z.strictObject({ op: z.literal('follow'), part: id, path: path3d, speed: finite.min(0).max(5) }),
+  z.strictObject({ op: z.literal('stop'), part: id }),
+  /** Makes a part see-through, to show what is inside it. */
+  z.strictObject({ op: z.literal('ghost'), part: id, opacity: finite.min(0).max(1).optional() }),
+  z.strictObject({ op: z.literal('solid'), part: id }),
+  /** Slices away the half of a part facing along this axis. */
+  z.strictObject({ op: z.literal('cut'), part: id, axis: axis.optional() }),
+  z.strictObject({ op: z.literal('uncut'), part: id }),
   z.strictObject({ op: z.literal('highlight'), part: id }),
   z.strictObject({ op: z.literal('unhighlight'), part: id }),
   z.strictObject({
@@ -129,6 +203,8 @@ export const lessonSchema = z.strictObject({
 
 export type LessonPart = z.infer<typeof partSchema>;
 export type LessonFigure = z.infer<typeof figureSchema>;
+export type LessonDiagram = z.infer<typeof diagramSchema>;
+export type MaterialName = z.infer<typeof materialSchema>;
 export type LessonStep = z.infer<typeof stepSchema>;
 export type LessonLine = z.infer<typeof lineSchema>;
 export type OverlayLesson = z.infer<typeof lessonSchema>;
@@ -139,6 +215,10 @@ export function validateOverlayLesson(value: unknown): OverlayLesson {
   const figures = lesson.figures ?? [];
   if (lesson.parts.length + figures.length === 0) throw new Error('A lesson needs something to show.');
   const ids = new Set<string>();
+  for (const part of lesson.parts) {
+    if (part.parent && !ids.has(part.parent)) throw new Error(`Part ${part.id}: its parent must come first.`);
+    ids.add(part.id);
+  }
   const known = new Map<string, LessonFigure>();
   for (const figure of figures) {
     if (ids.has(figure.id)) throw new Error(`Duplicate figure id: ${figure.id}`);
@@ -147,9 +227,10 @@ export function validateOverlayLesson(value: unknown): OverlayLesson {
     ids.add(figure.id);
     known.set(figure.id, figure);
   }
+  const partIds = new Set<string>();
   for (const part of lesson.parts) {
-    if (ids.has(part.id)) throw new Error(`Duplicate part id: ${part.id}`);
-    ids.add(part.id);
+    if (partIds.has(part.id)) throw new Error(`Duplicate part id: ${part.id}`);
+    partIds.add(part.id);
     if (part.shape === 'gear' && part.bore !== undefined && part.bore >= rootRadius(part.teeth, part.module)) {
       throw new Error(`Gear ${part.id}: bore does not fit inside the teeth.`);
     }
@@ -175,6 +256,8 @@ export function figureProblem(figure: LessonFigure, known: ReadonlyMap<string, L
       return figure.xMin < figure.xMax && figure.yMin < figure.yMax ? undefined : 'the axis ranges are backwards or empty';
     case 'bars':
       return figure.labels.length === figure.values.length ? undefined : 'bars need one label per value';
+    case 'group':
+      return figure.members.every(member => known.has(member)) ? undefined : 'a group needs earlier members';
     default:
       return undefined;
   }
