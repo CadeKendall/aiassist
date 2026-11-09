@@ -9,7 +9,7 @@ const LINK_COLOR = '#C9D2DC';
 const MAX_COLUMNS = 4;
 
 /** How a generated piece gets revealed. Anything not listed is revealed by the lesson itself. */
-export type Role = 'node' | 'link' | 'auxiliary' | 'member';
+export type Role = 'node' | 'link' | 'auxiliary' | 'member' | 'step';
 
 export interface LaidOut {
   figures: LessonFigure[];

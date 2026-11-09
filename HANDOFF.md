@@ -30,6 +30,13 @@ The model writes short descriptions, and code does the drawing. A new library pa
 ## Note and pointer
 A lesson plays inside a solid card that can be dragged by its yellow bar. Closing it does the same as Ctrl+Alt+X. The overlay window still ignores the mouse everywhere except over the note: `updateNoteClicks` in `electron/overlay-main.ts` polls the cursor, because Windows can only switch click-through for a whole window. The pointer is a drawn arrow in `overlay/pointer.ts` and never moves the real mouse. `shared/pointer-plan.ts` decides where it goes from each line's steps and words, so Codex does not have to write it. The overlay cannot take focus, and Chromium discards real clicks on such a window (`WM_MOUSEACTIVATE` answers no-activate-and-discard). That keeps a click on the note from reaching the app underneath or taking its focus, so presses are read from the global hook and handed to the page with `sendInputEvent`. Events sent straight to the window skip this step, so they cannot prove real clicks work. `OVERLAY_NOTE_TEST=drag` or `close` runs the press handling with a stand-in pointer.
 
+## Subject packs
+`shared/packs/` holds 34 ready-made pictures for finance, coding and LLM use (`finance.ts`, `coding.ts`, `llm.ts`). Codex writes one short `{"diagram":{"type":"option_payoff",...}}` line; the form checks its fields with zod, works out the numbers and lays out ordinary figures, so nothing new is sent to the overlay and the math cannot be wrong. They are data shipped with the app, not training, and every form is always available.
+
+To add a form, add one `form(name, doc, schema, sample, draw)` to a pack. Its instructions for Codex are built from `doc`, and `tests/packs.test.ts` picks it up from the registry. Add its largest allowed input to `tests/pack-stress.ts`. Tests cannot see overlapping text, so look at the form rendered too.
+
+Roles decide when things appear: scenery goes into one `backdrop` group that the pointer ignores, which also keeps big pictures under the 40-reveals-a-line limit. A section with the `step` role appears one per line unless the lesson shows it itself.
+
 ## Testing
 `npm run build:overlay`, then `npm test`. `scripts/check-overlay.ps1 -OutDir <existing folder>` checks click-through, focus and capture exclusion.
 
@@ -45,6 +52,6 @@ The user is often using this computer, sometimes in a lecture. So tests should n
 - Fullscreen apps: lessons are lifted back on top every 1.5 s. Tested against a small always-on-top window, not a real fullscreen app. Exclusive-mode games will still cover it.
 - Not tested with real key presses or sound: Ctrl+Alt+M, Ctrl+Alt+S, real speech timing, and interrupting a lesson while it is being written.
 - Keyboard hook recovery: reinstalling is tested, but the case where the hook cannot see the talk keys being released (going by key repeat instead) has not been exercised.
-- Clicks passing through around the note, and dragging it with a real mouse: confirm on a real run. The pointer's timing against real speech is also untested, since test runs are muted.
+- The pointer's timing against real speech is also untested, since test runs are muted.
 - Long sessions beyond 16 questions. Over 16 questions with a screen picture each, the first line stayed at 3 to 5 s with no upward trend.
 - It runs from this folder, so moving the folder breaks the shortcut. Run `scripts/install-windows.ps1` again afterward. There is no packaged installer.

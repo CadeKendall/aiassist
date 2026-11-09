@@ -7,6 +7,8 @@ import { arrowFlowPath, arrowHead, chartFrame, dataToBoard, formatTick, linkPath
 const SVG = 'http://www.w3.org/2000/svg';
 const FONT = { small: 2.9, medium: 3.6, large: 5.2 };
 const TICK_FONT = 2.5;
+const CODE_FONT = 3.1;
+const CODE_LINE_HEIGHT = 1.55;
 const CHAR_WIDTH = 0.54;
 const LINE_HEIGHT = 1.2;
 const LABEL_PADDING = 1.2;
@@ -161,7 +163,7 @@ export class Board {
         this.buildLink(figure, group);
         break;
       case 'text':
-        group.appendChild(textBlock(wrapText(figure.text, 46), figure.x, figure.y, FONT[figure.size ?? 'medium']));
+        group.appendChild(textBlock(wrapText(figure.text, figure.width ? Math.floor(figure.width / (FONT[figure.size ?? 'medium'] * CHAR_WIDTH)) : 46), figure.x, figure.y, FONT[figure.size ?? 'medium']));
         break;
       case 'axes':
         this.buildAxes(figure, group);
@@ -177,6 +179,14 @@ export class Board {
       case 'equation':
         this.buildEquation(figure, group);
         break;
+      case 'codeline': {
+        const height = CODE_FONT * CODE_LINE_HEIGHT;
+        group.appendChild(svg('rect', { x: figure.x - 1, y: figure.y - height / 2, width: figure.width + 2, height, rx: 0.8 }, 'code-strip'));
+        const line = svg('text', { x: figure.x, y: figure.y, 'font-size': CODE_FONT }, 'code-text');
+        line.textContent = figure.text;
+        group.appendChild(line);
+        break;
+      }
       case 'group':
         break;
     }

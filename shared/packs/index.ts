@@ -1,0 +1,26 @@
+import type { LaidOut } from '../layout';
+import { CODING } from './coding';
+import { FINANCE } from './finance';
+import type { Form } from './form';
+import { LLM } from './llm';
+
+export const PACKS: Record<string, Form[]> = { Finance: FINANCE, Coding: CODING, 'LLM use': LLM };
+
+export const FORMS = new Map<string, Form>(Object.values(PACKS).flat().map(entry => [entry.name, entry]));
+
+/** Draws a form, or gives nothing if there is no such form or its arguments are bad. */
+export function buildForm(value: unknown): LaidOut | undefined {
+  if (typeof value !== 'object' || value === null || !('type' in value)) return undefined;
+  const { type, ...args } = value as { type: unknown };
+  if (typeof type !== 'string') return undefined;
+  try {
+    return FORMS.get(type)?.build(args);
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the model is told, built from the forms themselves so the two cannot drift apart. */
+export const FORM_INSTRUCTIONS = Object.entries(PACKS)
+  .map(([pack, forms]) => `${pack}:\n${forms.map(entry => `- "${entry.name}": ${entry.doc}`).join('\n')}`)
+  .join('\n');

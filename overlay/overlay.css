@@ -410,3 +410,21 @@ body {
     animation: none;
   }
 }
+
+#board .code-text {
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-weight: 400;
+  text-anchor: start;
+  white-space: pre;
+}
+
+/* Invisible until the line is being talked about. */
+#board .code-strip {
+  fill: currentColor;
+  fill-opacity: 0;
+  transition: fill-opacity 200ms ease;
+}
+
+#board .highlighted .code-strip {
+  fill-opacity: 0.32;
+}

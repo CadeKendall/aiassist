@@ -172,7 +172,9 @@ test('axis numbers are round and stay inside the range', () => {
   assert.deepEqual(niceTicks(-5, 5), [-4, -2, 0, 2, 4]);
   assert.deepEqual(niceTicks(0, 1), [0, 0.2, 0.4, 0.6, 0.8, 1]);
   assert.equal(formatTick(0.30000000000000004), '0.3');
-  assert.equal(formatTick(2500000), '3e6');
+  assert.equal(formatTick(2500000), '2.5M');
+  assert.equal(formatTick(-355600), '-356K');
+  assert.equal(formatTick(2024), '2024');
 });
 
 test('chart values land on the right spot, and values off the chart are held at its edge', () => {

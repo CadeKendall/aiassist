@@ -223,7 +223,11 @@ export function niceTicks(min: number, max: number, target = 5): number[] {
 
 export function formatTick(value: number): string {
   const size = Math.abs(value);
-  if (size >= 1e6 || (size > 0 && size < 1e-3)) return value.toExponential(0).replace('e+', 'e');
+  if (size > 0 && size < 1e-3) return value.toExponential(0).replace('e+', 'e');
+  // Thousands start at 10,000 so that years such as 2024 stay as they are.
+  for (const [from, unit, name] of [[1e12, 1e12, 'T'], [1e9, 1e9, 'B'], [1e6, 1e6, 'M'], [1e4, 1e3, 'K']] as const) {
+    if (size >= from) return `${Number((value / unit).toPrecision(3))}${name}`;
+  }
   return String(Number(value.toPrecision(4)));
 }
 

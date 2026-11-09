@@ -1,4 +1,5 @@
-import { layOut, type Role } from './layout';
+import { layOut, type LaidOut, type Role } from './layout';
+import { buildForm } from './packs/index';
 import { isDuplicate, repairFigure, repairPart } from './model-repair';
 import { diagramSchema, figureProblem, figureSchema, lineSchema, partSchema, rootRadius, validateOverlayLesson, type LessonFigure, type LessonLine, type LessonPart, type OverlayLesson } from './lesson';
 
@@ -33,6 +34,8 @@ export class LessonStream {
   private readonly shown = new Set<string>();
   /** Arrows laid out for you, which appear once both of their ends have. */
   private readonly autoLinks: { id: string; from: string; to: string }[] = [];
+  /** Things meant to appear in turn. If a line does not show one, it brings on the next. */
+  private readonly stepped: string[] = [];
 
   get lineCount(): number {
     return this.lines.length;
@@ -115,15 +118,18 @@ export class LessonStream {
     this.ids.add(figure.id);
     this.figures.set(figure.id, figure);
     if (role === 'auxiliary') this.unrevealed.set(figure.id, 1);
+    if (role === 'step') this.stepped.push(figure.id);
     if (!role) this.unrevealed.set(figure.id, 0);
     if (role === 'link' && figure.kind === 'link') this.autoLinks.push({ id: figure.id, from: figure.from, to: figure.to });
     return [{ kind: 'figure', figure }];
   }
 
   private readDiagram(value: unknown): StreamItem[] {
+    if (this.parts.length > 0) return [];
     const parsed = diagramSchema.safeParse(value);
-    if (!parsed.success || this.parts.length > 0) return [];
-    const { figures, roles } = layOut(parsed.data);
+    const laidOut: LaidOut | undefined = parsed.success ? layOut(parsed.data) : buildForm(value);
+    if (!laidOut) return [];
+    const { figures, roles } = laidOut;
     return figures.flatMap(figure => (this.figures.size < MAX_FIGURES ? this.addFigure(figure, roles.get(figure.id) ?? 'node') : []));
   }
 
@@ -145,6 +151,9 @@ export class LessonStream {
         reveal(step.part);
       }
     }
+    const showsAStep = steps.some(step => !keepsHidden.has(step.op) && this.stepped.includes(step.part));
+    const nextStep = this.stepped.find(part => !this.shown.has(part));
+    if (!showsAStep && nextStep) reveal(nextStep);
     // Written at least one line ago and still not revealed, so it was forgotten.
     for (const [part, age] of this.unrevealed) {
       if (age >= 1) reveal(part);

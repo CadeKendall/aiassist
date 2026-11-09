@@ -1,3 +1,4 @@
+import { BACKDROP_ID } from '../shared/lesson';
 import type { OverlayBridge } from '../shared/overlay-bridge';
 import type { LessonLine, OverlayLesson } from '../shared/lesson';
 import { Narrator } from './narrator';
@@ -39,7 +40,9 @@ function addPart(part: LessonPart): void {
 
 function addFigure(figure: LessonFigure): void {
   board.addFigure(figure);
+  if (figure.id === BACKDROP_ID) return;
   const text = 'text' in figure ? figure.text : undefined;
+  if (figure.kind === 'codeline') return void pointerTargets.set(figure.id, { name: figure.id, arrow: false });
   pointerTargets.set(figure.id, { name: text ?? readableName(figure.id), arrow: figure.kind === 'link' });
 }
 

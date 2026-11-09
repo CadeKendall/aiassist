@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { FORM_INSTRUCTIONS } from '../shared/packs/index';
 import { createInterface } from 'node:readline';
 import type { OverlayLesson } from '../shared/lesson';
 import { LessonStream, type StreamItem } from '../shared/lesson-stream';
@@ -95,6 +96,9 @@ For a 2D lesson, write one "diagram" line whenever the idea has a structure, and
 - "cycle": nodes in order; edges are optional
 - "timeline": nodes in order, each with an optional "date"
 - {"diagram":{"type":"compare","columns":[{"id","text","items":["short point"]}]}}: 2 to 4 things side by side
+Ready-made forms do the math and layout for you, and are always better than drawing the same thing yourself. Write {"diagram":{"type":"NAME", ...fields}} with these fields. Percents are written 8 for 8%. Use the numbers from the question or screen, or simple round ones if none are given. Everything appears by itself on the next line unless noted, and the listed ids can be used in steps such as "highlight", "label" and "flow".
+${FORM_INSTRUCTIONS}
+
 Node ids are letters, numbers and underscores. Reveal things with "show" on a node or column id. An arrow appears by itself once both of its ends are showing, and its id is from-to-to, for "flow" and "highlight".
 
 Use figures only for what a diagram cannot express, such as graphs and flat drawings:
@@ -102,6 +106,7 @@ Use figures only for what a diagram cannot express, such as graphs and flat draw
 Each figure has id, kind and color, and the fields for its kind, with no others:
 - "equation": x, y (its center), tex (LaTeX), and optionally size. Use it whenever you show maths
 - "group": members (ids of earlier figures) and no color. They appear and highlight as one
+- "codeline": x, y, width, text. One left-aligned line of code; the "code" form is usually better
 - "box": x, y (its center), width, height, and optionally text
 - "ellipse": x, y (its center), rx, ry, and optionally text
 - "polygon": points (3 or more [x, y])

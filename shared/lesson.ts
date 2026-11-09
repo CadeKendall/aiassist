@@ -11,6 +11,9 @@ const positive = finite.positive().max(100);
 const color = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 
 const axis = z.enum(['x', 'y', 'z']);
+/** The scenery of a ready-made form, which should appear but is not worth pointing at. */
+export const BACKDROP_ID = 'backdrop';
+
 export const materialSchema = z.enum(['plastic', 'metal', 'matte', 'rubber', 'glass', 'glow']);
 const path3d = z.array(vec3).min(2).max(60);
 const point2d = z.tuple([coordinate, coordinate]);
@@ -108,7 +111,7 @@ export const figureSchema = z.discriminatedUnion('kind', [
     smooth: z.boolean().optional(),
   }),
   z.strictObject({ id, color, kind: z.literal('link'), from: id, to: id, text: figureText.optional() }),
-  z.strictObject({ id, color, kind: z.literal('text'), x: boardX, y: boardY, text: z.string().min(1).max(120), size: z.enum(['small', 'medium', 'large']).optional() }),
+  z.strictObject({ id, color, kind: z.literal('text'), x: boardX, y: boardY, text: z.string().min(1).max(120), size: z.enum(['small', 'medium', 'large']).optional(), width: extent.optional() }),
   z.strictObject({
     id,
     color: color.optional(),
@@ -123,7 +126,9 @@ export const figureSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ id, color: color.optional(), kind: z.literal('equation'), x: boardX, y: boardY, tex: z.string().min(1).max(240), size: z.enum(['small', 'medium', 'large']).optional() }),
   /** Several figures that appear and are highlighted as one. */
-  z.strictObject({ id, kind: z.literal('group'), members: z.array(id).min(1).max(30) }),
+  z.strictObject({ id, kind: z.literal('group'), members: z.array(id).min(1).max(30), text: figureText.optional() }),
+  /** One line of source code, left-aligned in a fixed-width font. */
+  z.strictObject({ id, color, kind: z.literal('codeline'), x: boardX, y: boardY, width: extent, text: z.string().min(1).max(120) }),
   z.strictObject({ id, color, kind: z.literal('plot'), axes: id, points: z.array(z.tuple([value, value])).min(2).max(200), smooth: z.boolean().optional() }),
   z.strictObject({
     id,
