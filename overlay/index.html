@@ -10,9 +10,22 @@
     <link rel="stylesheet" href="./overlay.css" />
   </head>
   <body>
-    <div id="stage"><canvas id="model"></canvas><div id="labels"></div></div>
-    <svg id="board" aria-hidden="true"></svg>
-    <p id="caption" aria-live="polite"></p>
+    <section id="note">
+      <header id="note-bar">
+        <span id="note-title"></span>
+        <button id="note-close" type="button" aria-label="Close and stop">&#x2715;</button>
+      </header>
+      <div id="note-body">
+        <div id="stage"><canvas id="model"></canvas><div id="labels"></div></div>
+        <svg id="board" aria-hidden="true"></svg>
+        <div id="pointer" aria-hidden="true">
+          <span id="pointer-ring"></span>
+          <svg viewBox="0 0 24 28" width="26" height="30"><path d="M2 2 L2 23 L8 17.5 L12 26 L16 24 L12 15.8 L20 15 Z" /></svg>
+        </div>
+      </div>
+      <p id="caption" aria-live="polite"></p>
+    </section>
+    <p id="status" aria-live="polite"></p>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

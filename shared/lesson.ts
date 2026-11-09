@@ -172,6 +172,8 @@ const stepSchema = z.discriminatedUnion('op', [
   /** Slices away the half of a part facing along this axis. */
   z.strictObject({ op: z.literal('cut'), part: id, axis: axis.optional() }),
   z.strictObject({ op: z.literal('uncut'), part: id }),
+  /** Sends the on-screen pointer here without changing anything. */
+  z.strictObject({ op: z.literal('point'), part: id }),
   z.strictObject({ op: z.literal('highlight'), part: id }),
   z.strictObject({ op: z.literal('unhighlight'), part: id }),
   z.strictObject({

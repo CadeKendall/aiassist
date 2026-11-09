@@ -7,6 +7,15 @@ const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms
 
 export type SpeechMode = 'voice' | 'timed';
 
+const SPEECH_CLOCK_TICK_MS = 100;
+
+function startSpeechClock(onProgress: (chars: number) => void): () => void {
+  const startedAt = performance.now();
+  onProgress(0);
+  const timer = setInterval(() => onProgress(((performance.now() - startedAt) / 1000) * ESTIMATED_CHARS_PER_SECOND), SPEECH_CLOCK_TICK_MS);
+  return () => clearInterval(timer);
+}
+
 /** Windows voices load late, so give them a moment before deciding there are none. */
 async function loadVoices(): Promise<SpeechSynthesisVoice[]> {
   const voices = speechSynthesis.getVoices();
@@ -44,42 +53,47 @@ export class Narrator {
     return this.ready;
   }
 
-  async speak(text: string, onStart: () => void): Promise<SpeechMode> {
+  /** `onProgress` reports how many characters of the line have been reached. */
+  async speak(text: string, onStart: () => void, onProgress: (chars: number) => void = () => {}): Promise<SpeechMode> {
     await this.prepare();
-    if (this.muted || !this.voice) return this.speakSilently(text, onStart);
+    if (this.muted || !this.voice) return this.speakSilently(text, onStart, onProgress);
     let shown = false;
     const show = () => {
       shown = true;
       onStart();
     };
-    if (await this.speakAloud(text, show)) return 'voice';
+    if (await this.speakAloud(text, show, onProgress)) return 'voice';
     // A voice that never started has not shown the line yet.
     if (shown) return 'timed';
-    return this.speakSilently(text, onStart);
+    return this.speakSilently(text, onStart, onProgress);
   }
 
   stop(): void {
     speechSynthesis.cancel();
   }
 
-  private async speakSilently(text: string, onStart: () => void): Promise<SpeechMode> {
+  private async speakSilently(text: string, onStart: () => void, onProgress: (chars: number) => void): Promise<SpeechMode> {
     onStart();
+    const stopClock = startSpeechClock(onProgress);
     await wait(estimateSpeechMs(text));
+    stopClock();
     return 'timed';
   }
 
   /** Resolves true once the line has been spoken, false if it never started. */
-  private speakAloud(text: string, onStart: () => void): Promise<boolean> {
+  private speakAloud(text: string, onStart: () => void, onProgress: (chars: number) => void): Promise<boolean> {
     return new Promise(resolve => {
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.voice = this.voice!;
       let started = false;
       let settled = false;
       let endGuard: ReturnType<typeof setTimeout> | undefined;
+      let stopClock = () => {};
 
       const settle = (result: boolean) => {
         if (settled) return;
         settled = true;
+        stopClock();
         clearTimeout(startGuard);
         clearTimeout(endGuard);
         resolve(result);
@@ -89,8 +103,14 @@ export class Narrator {
         started = true;
         clearTimeout(startGuard);
         onStart();
+        stopClock = startSpeechClock(onProgress);
         // Some voices never report the end of a line.
         endGuard = setTimeout(() => settle(true), estimateSpeechMs(text) * 2 + 3000);
+      };
+      // Voices that report each word replace the estimate with the real position.
+      utterance.onboundary = event => {
+        stopClock();
+        onProgress(event.charIndex);
       };
       utterance.onend = () => settle(started);
       utterance.onerror = () => settle(started);

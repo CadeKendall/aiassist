@@ -1,7 +1,8 @@
 import katex from 'katex';
 import { clearBow } from '../shared/diagram';
 import { BOARD_HEIGHT, BOARD_WIDTH, type LessonFigure, type LessonStep } from '../shared/lesson';
-import { arrowHead, chartFrame, dataToBoard, formatTick, linkPath, linkTextCenter, niceTicks, pathThrough, readableColor, wrapText, type Axes, type Node, type Point } from '../shared/diagram';
+import { layoutLabels, type LabelBox } from '../shared/label-layout';
+import { arrowFlowPath, arrowHead, chartFrame, dataToBoard, formatTick, linkPath, linkTextCenter, niceTicks, pathPieces, pathThrough, piecesPath, readableColor, wrapText, type Axes, type Node, type PathPiece, type Point } from '../shared/diagram';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const FONT = { small: 2.9, medium: 3.6, large: 5.2 };
@@ -9,12 +10,13 @@ const TICK_FONT = 2.5;
 const CHAR_WIDTH = 0.54;
 const LINE_HEIGHT = 1.2;
 const LABEL_PADDING = 1.2;
+const LABEL_SPACING = 0.8;
 const RETURN_ARROW_BOW = 7;
 
 interface Drawn {
   figure: LessonFigure;
   group: SVGGElement;
-  label?: { group: SVGGElement; text: SVGTextElement; plate: SVGRectElement };
+  label?: { group: SVGGElement; text: SVGTextElement; plate: SVGRectElement; box?: LabelBox };
 }
 
 type Attributes = Record<string, string | number>;
@@ -50,6 +52,9 @@ function fitted(content: string, width: number, height: number): { lines: string
 }
 
 /** Draws 2D lessons on a dark card, so they stay readable over any desktop. */
+const POINTER_ACROSS = 0.8;
+const POINTER_DOWN = 0.78;
+
 export class Board {
   private readonly figures = new Map<string, Drawn>();
   private readonly linkPairs = new Set<string>();
@@ -110,6 +115,18 @@ export class Board {
     }
   }
 
+  /** A spot on a showing figure, off its center so the pointer does not cover its text. */
+  pointOf(id: string): { x: number; y: number } | undefined {
+    const drawn = this.figures.get(id);
+    if (!drawn) return undefined;
+    if (drawn.figure.kind === 'group') return drawn.figure.members.map(member => this.pointOf(member)).find(point => point !== undefined);
+    if (!drawn.group.classList.contains('shown')) return undefined;
+    const box = drawn.group.getBoundingClientRect();
+    const area = this.root.getBoundingClientRect();
+    if (box.width === 0 && box.height === 0) return undefined;
+    return { x: box.left - area.left + box.width * POINTER_ACROSS, y: box.top - area.top + box.height * POINTER_DOWN };
+  }
+
   fadeAll(): void {
     this.root.classList.remove('visible');
   }
@@ -137,7 +154,7 @@ export class Board {
         group.appendChild(svg('polygon', { points: corners(figure.points) }, 'body'));
         break;
       case 'line':
-        this.addStroke(group, pathThrough(figure.points, figure.smooth), figure.dashed);
+        this.addStroke(group, pathThrough(figure.points, figure.smooth), figure.dashed, figure.arrow ? arrowFlowPath(pathPieces(figure.points, figure.smooth)) : undefined);
         if (figure.arrow) this.addHead(group, figure.points[figure.points.length - 1], figure.points[figure.points.length - 2]);
         break;
       case 'link':
@@ -185,10 +202,11 @@ export class Board {
     group.appendChild(textBlock(lines, x, y, size));
   }
 
-  private addStroke(group: SVGGElement, path: string, dashed = false): void {
+  /** `flow` is the path for the moving dots: the stroke's own unless given, none if null. */
+  private addStroke(group: SVGGElement, path: string, dashed = false, flow: string | null = path): void {
     // A dashed line cannot also use dashes to draw itself on, so it fades in instead.
     group.appendChild(svg('path', dashed ? { d: path, 'stroke-dasharray': '2.4 2' } : { d: path, pathLength: 1 }, dashed ? 'stroke' : 'stroke draw'));
-    group.appendChild(svg('path', { d: path }, 'flow'));
+    if (flow) group.appendChild(svg('path', { d: flow }, 'flow'));
   }
 
   private addHead(group: SVGGElement, tip: Point, from: Point): void {
@@ -205,7 +223,8 @@ export class Board {
     const route = linkPath(from, to, clearBow(from, to, others, BOARD_WIDTH, BOARD_HEIGHT, preferred));
     if (!route) return;
     const { start, end, control } = route;
-    this.addStroke(group, control ? `M${start.join(' ')}Q${control.join(' ')} ${end.join(' ')}` : pathThrough([start, end]));
+    const pieces: PathPiece[] = [control ? [start, control, end] : [start, end]];
+    this.addStroke(group, piecesPath(pieces), false, arrowFlowPath(pieces));
     this.addHead(group, end, control ?? start);
     if (!figure.text) return;
     const lines = wrapText(figure.text, 24);
@@ -272,15 +291,21 @@ export class Board {
       const text = group.appendChild(svg('text', { 'font-size': FONT.small }));
       return { group, plate, text };
     })();
-    const { group, plate, text } = drawn.label;
+    const label = drawn.label;
+    const { group, plate, text } = label;
     text.textContent = content;
     const box = drawn.group.getBBox();
     const measured = text.getBBox();
     const width = measured.width + LABEL_PADDING * 2;
     const height = measured.height + LABEL_PADDING;
-    const x = Math.min(BOARD_WIDTH - width / 2 - 1, Math.max(width / 2 + 1, box.x + box.width / 2));
     const wanted = side === 'above' ? box.y - height / 2 - 1.5 : box.y + box.height + height / 2 + 1.5;
-    const y = Math.min(BOARD_HEIGHT - height / 2 - 1, Math.max(height / 2 + 1, wanted));
+    // Labels already showing keep their places, so the board does not shift under the viewer.
+    const showing = [...this.figures.values()].flatMap(other => (other !== drawn && other.label?.box && other.label.group.classList.contains('visible') ? [other.label.box] : []));
+    const mine = { x: box.x + box.width / 2 - width / 2, y: wanted - height / 2, width, height };
+    const spot = layoutLabels([...showing, mine], { left: 1, top: 1, right: BOARD_WIDTH - 1, bottom: BOARD_HEIGHT - 1 }, { gap: LABEL_SPACING }).at(-1)!;
+    label.box = { x: spot.x, y: spot.y, width, height };
+    const x = spot.x + width / 2;
+    const y = spot.y + height / 2;
     text.setAttribute('x', String(x));
     text.setAttribute('y', String(y));
     plate.setAttribute('x', String(x - width / 2));

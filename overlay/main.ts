@@ -3,6 +3,10 @@ import type { LessonLine, OverlayLesson } from '../shared/lesson';
 import { Narrator } from './narrator';
 import { Stage } from './stage';
 import { Board } from './board';
+import { Pointer } from './pointer';
+import { planPointer, readableName, type PointerStop, type PointerTarget } from '../shared/pointer-plan';
+import type { LessonFigure, LessonPart } from '../shared/lesson';
+import { clampNote, defaultNotePosition } from '../shared/note';
 import 'katex/dist/katex.min.css';
 
 declare global {
@@ -17,11 +21,84 @@ const GAP_BETWEEN_LINES_MS = 220;
 
 const bridge = window.overlay;
 const caption = document.getElementById('caption')!;
+const status = document.getElementById('status')!;
+const note = document.getElementById('note')!;
+const noteBar = document.getElementById('note-bar')!;
+const noteTitle = document.getElementById('note-title')!;
+const noteClose = document.getElementById('note-close')!;
 const stage = new Stage(document.getElementById('model') as HTMLCanvasElement, document.getElementById('labels')!);
 const board = new Board(document.getElementById('board') as unknown as SVGSVGElement);
 const narrator = new Narrator(bridge.muted);
+const pointer = new Pointer(document.getElementById('pointer')!, id => stage.pointOf(id) ?? board.pointOf(id));
+const pointerTargets = new Map<string, PointerTarget>();
+
+function addPart(part: LessonPart): void {
+  stage.addPart(part);
+  pointerTargets.set(part.id, { name: readableName(part.id), arrow: false });
+}
+
+function addFigure(figure: LessonFigure): void {
+  board.addFigure(figure);
+  const text = 'text' in figure ? figure.text : undefined;
+  pointerTargets.set(figure.id, { name: text ?? readableName(figure.id), arrow: figure.kind === 'link' });
+}
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+// Remembered between lessons, so a note stays where you dragged it.
+let notePosition: { x: number; y: number } | undefined;
+const noteVisible = () => note.classList.contains('visible');
+
+function placeNote(x: number, y: number): void {
+  const { x: left, y: top } = clampNote({ x, y, width: note.offsetWidth, height: note.offsetHeight }, window.innerWidth, window.innerHeight);
+  notePosition = { x: left, y: top };
+  note.style.transform = `translate(${left}px, ${top}px)`;
+}
+
+function reportNoteArea(): void {
+  if (noteVisible() && notePosition) bridge.noteArea({ ...notePosition, width: note.offsetWidth, height: note.offsetHeight });
+}
+
+function showNote(): void {
+  if (noteVisible()) return;
+  const start = notePosition ?? defaultNotePosition(note.offsetWidth, note.offsetHeight, window.innerWidth, window.innerHeight);
+  placeNote(start.x, start.y);
+  note.classList.add('visible');
+  reportNoteArea();
+}
+
+function hideNote(): void {
+  note.classList.remove('visible', 'dragging');
+  bridge.noteHeld(false);
+  bridge.noteArea(null);
+}
+
+// A caption of a different length changes the note's height.
+new ResizeObserver(reportNoteArea).observe(note);
+
+noteClose.addEventListener('click', () => bridge.closeNote());
+noteClose.addEventListener('pointerdown', event => event.stopPropagation());
+
+noteBar.addEventListener('pointerdown', downEvent => {
+  if (!notePosition) return;
+  const offsetX = downEvent.clientX - notePosition.x;
+  const offsetY = downEvent.clientY - notePosition.y;
+  noteBar.setPointerCapture(downEvent.pointerId);
+  note.classList.add('dragging');
+  bridge.noteHeld(true);
+  const move = (event: PointerEvent) => placeNote(event.clientX - offsetX, event.clientY - offsetY);
+  const end = () => {
+    noteBar.removeEventListener('pointermove', move);
+    noteBar.removeEventListener('pointerup', end);
+    noteBar.removeEventListener('pointercancel', end);
+    note.classList.remove('dragging');
+    bridge.noteHeld(false);
+    reportNoteArea();
+  };
+  noteBar.addEventListener('pointermove', move);
+  noteBar.addEventListener('pointerup', end);
+  noteBar.addEventListener('pointercancel', end);
+});
 
 let frames = 0;
 let worstFrameMs = 0;
@@ -32,6 +109,7 @@ let frameRequest = 0;
 function loop(now: number): void {
   frameRequest = requestAnimationFrame(loop);
   stage.frame(now);
+  pointer.frame(now);
   frames += 1;
   if (lastFrame) worstFrameMs = Math.max(worstFrameMs, now - lastFrame);
   lastFrame = now;
@@ -71,6 +149,8 @@ function begin(): number {
   queue = [];
   noMoreLines = false;
   narrator.stop();
+  pointer.hide();
+  pointerTargets.clear();
   stage.begin();
   board.begin();
   startLoop();
@@ -91,14 +171,21 @@ async function perform(thisPlay: number): Promise<void> {
       if (stale()) return;
       continue;
     }
+    let stops: PointerStop[] = [];
     const mode = await narrator.speak(line.say, () => {
       if (stale()) return;
+      status.classList.remove('visible');
+      showNote();
       caption.textContent = line.say;
       caption.classList.add('visible');
       for (const step of line.steps) {
         stage.apply(step);
         board.apply(step);
       }
+      stops = planPointer(line.say, line.steps, pointerTargets);
+    }, chars => {
+      if (stale()) return;
+      while (stops.length && stops[0].at <= chars) pointer.aim(stops.shift()!.part);
     });
     if (stale()) return;
     bridge.report({ type: 'line', index: index++, mode, voice: narrator.voiceName() });
@@ -109,6 +196,8 @@ async function perform(thisPlay: number): Promise<void> {
   if (index > 0) await wait(HOLD_AFTER_LESSON_MS);
   if (stale()) return;
   caption.classList.remove('visible');
+  hideNote();
+  pointer.hide();
   stage.fadeAll();
   board.fadeAll();
   await wait(FADE_OUT_MS);
@@ -128,9 +217,11 @@ function start(thisPlay: number): void {
 
 function play(lesson: OverlayLesson): void {
   caption.classList.remove('visible');
+  status.classList.remove('visible');
+  noteTitle.textContent = lesson.title;
   const thisPlay = begin();
-  for (const part of lesson.parts) stage.addPart(part);
-  for (const figure of lesson.figures ?? []) board.addFigure(figure);
+  for (const part of lesson.parts) addPart(part);
+  for (const figure of lesson.figures ?? []) addFigure(figure);
   if (lesson.parts.length) stage.settle();
   queue = [...lesson.lines];
   noMoreLines = true;
@@ -144,6 +235,8 @@ function stop(): void {
   narrator.stop();
   cancelAnimationFrame(frameRequest);
   caption.classList.remove('visible');
+  hideNote();
+  pointer.hide();
   stage.clear();
   stage.renderEmpty();
   board.clear();
@@ -153,16 +246,26 @@ bridge.onStop(stop);
 bridge.onMuted(muted => narrator.setMuted(muted));
 
 bridge.onStatus(text => {
-  caption.textContent = text ?? '';
-  caption.classList.toggle('visible', text !== null);
+  status.textContent = text ?? '';
+  status.classList.toggle('visible', text !== null);
+});
+
+bridge.onStreamTitle(title => {
+  noteTitle.textContent = title;
 });
 
 bridge.onPlay(play);
 
 // "Thinking" stays in the caption until the first line replaces it.
 bridge.onStreamBegin(() => start(begin()));
-bridge.onStreamPart(part => stage.addPart(part));
-bridge.onStreamFigure(figure => board.addFigure(figure));
+bridge.onStreamPart(part => {
+  addPart(part);
+  showNote();
+});
+bridge.onStreamFigure(figure => {
+  addFigure(figure);
+  showNote();
+});
 bridge.onStreamLine(line => {
   queue.push(line);
   nudge();

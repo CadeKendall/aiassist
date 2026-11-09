@@ -76,7 +76,7 @@ Any part can also have:
 - "around": {"count", "radius", "axis"} for copies evenly around a circle, such as blades, bolts or teeth
 - "mirror": "x", "y" or "z", to add a mirror image, such as the other wing
 Each step has op and part, and these fields only where listed:
-- "show", "hide", "highlight", "unhighlight", "unlabel", "solid", "uncut", "stop": nothing else
+- "show", "hide", "highlight", "unhighlight", "unlabel", "solid", "uncut", "stop", "point": nothing else
 - "spin": speed, and optionally axis ("x", "y" or "z", default "z")
 - "slide": axis, distance, speed. Moves back and forth, such as a piston
 - "swing": axis, angle (degrees), speed. Rocks back and forth, such as a pendulum or valve
@@ -87,6 +87,7 @@ Each step has op and part, and these fields only where listed:
 - "cut": optionally axis (default "z"). Slices away the half facing that way, to show the inside; "uncut" undoes it
 - "label": text (60 characters at most), and optionally side ("above" or "below")
 - "flow": nothing else. It sends moving dots along a 2D "line" or "link"
+A pointer moves by itself to whatever a line shows or names. Use "point" only to send it back to something already on screen that the line talks about. Use the same words for a thing in "say" as in its id or label.
 A part or figure must be written before any step that names it. Do not put steps or labels inside them. Speeds for slide, swing and pulse are cycles per second, usually 0.2 to 2.
 
 For a 2D lesson, write one "diagram" line whenever the idea has a structure, and never work out positions for it yourself:

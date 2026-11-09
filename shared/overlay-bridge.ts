@@ -12,7 +12,13 @@ export interface OverlayBridge {
   ready(): void;
   finished(): void;
   report(report: OverlayReport): void;
+  /** Where the note is, so clicks there reach it. Null when no note is showing. */
+  noteArea(area: Rect | null): void;
+  /** While the note is being dragged, it keeps the mouse even if the pointer outruns it. */
+  noteHeld(held: boolean): void;
+  closeNote(): void;
   onPlay(listener: (lesson: OverlayLesson) => void): void;
+  onStreamTitle(listener: (title: string) => void): void;
   /** A lesson that arrives piece by piece while it is being written. */
   onStreamBegin(listener: () => void): void;
   onStreamPart(listener: (part: LessonPart) => void): void;

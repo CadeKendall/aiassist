@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { LessonPart, LessonStep, MaterialName } from '../shared/lesson';
+import { layoutLabels, type LabelPosition } from '../shared/label-layout';
 import { buildPieces } from './geometry';
 
 const FADE_SECONDS = 0.45;
@@ -7,8 +8,14 @@ const GHOST_SECONDS = 0.5;
 const CUT_SECONDS = 0.9;
 const FOV_DEGREES = 26;
 /** Room around the model for labels. */
-const FRAME_MARGIN = 1.32;
+const FRAME_MARGIN = 1.2;
 const LABEL_GAP_PX = 14;
+/** Clear space between two labels, and between a label and the edge of the stage. */
+const LABEL_SPACING_PX = 4;
+/** A moved label stays put until another spot is this much closer to its part. */
+const LABEL_HOLD_PX = 10;
+/** How quickly a label moves to a new spot. Higher is faster. */
+const LABEL_EASE = 10;
 /** How quickly the view moves out to fit parts that arrive later. Higher is faster. */
 const CAMERA_EASE = 3;
 const CAMERA_DIRECTION = new THREE.Vector3(0.28, 0.26, 1).normalize();
@@ -76,6 +83,17 @@ interface StagePart {
   stream?: Stream;
   label?: HTMLElement;
   labelSide: 'above' | 'below';
+  /** The order labels were shown in, which is their priority. Zero while not showing. */
+  labelRank: number;
+  /** Zero until measured. */
+  labelWidth: number;
+  labelHeight: number;
+  /** Where the label would sit if nothing else were in the way. */
+  labelWanted: LabelPosition;
+  /** The spot chosen for the label, as an offset from where it wants to be. */
+  labelGoal?: LabelPosition;
+  /** Its current offset, easing toward the goal. */
+  labelShift?: LabelPosition;
 }
 
 function makeMaterial(name: MaterialName, color: THREE.Color): THREE.MeshPhongMaterial {
@@ -112,6 +130,7 @@ export class Stage {
   private targetDistance = 0;
   private distance = 0;
   private viewRadius = 1;
+  private labelCount = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -198,9 +217,13 @@ export class Stage {
       ghostTarget: 1,
       stream,
       labelSide: 'above',
+      labelRank: 0,
+      labelWidth: 0,
+      labelHeight: 0,
+      labelWanted: { x: 0, y: 0 },
     });
 
-    this.extendBounds(group, sphere);
+    this.extendBounds(group, box);
   }
 
   private buildStream(part: Extract<LessonPart, { shape: 'stream' }>, content: THREE.Group, pieces: PieceMesh[]): Stream {
@@ -220,19 +243,40 @@ export class Stage {
   }
 
   /** Grows the framed area to include this part, wherever its parents have put it. */
-  private extendBounds(group: THREE.Group, sphere: THREE.Sphere): void {
-    const center = sphere.center.clone();
+  private extendBounds(group: THREE.Group, box: THREE.Box3): void {
+    const placed = box.clone();
     for (let node: THREE.Object3D | null = group; node && node !== this.root; node = node.parent) {
       node.updateMatrix();
-      center.applyMatrix4(node.matrix);
+      placed.applyMatrix4(node.matrix);
     }
-    this.bounds.union(new THREE.Box3().setFromCenterAndSize(center, new THREE.Vector3(1, 1, 1).multiplyScalar(sphere.radius * 2)));
-    const overall = this.bounds.getBoundingSphere(new THREE.Sphere());
-    this.targetCenter.copy(overall.center).negate();
-    this.targetDistance = (overall.radius * FRAME_MARGIN) / Math.sin(THREE.MathUtils.degToRad(FOV_DEGREES / 2));
-    this.viewRadius = overall.radius;
+    this.bounds.union(placed);
+    this.frameBounds();
     // The first part sets the view at once. Later ones move it gently.
     if (this.distance === 0) this.settle();
+  }
+
+  /** Finds how far back the camera must sit for the model to fill the view's actual shape. */
+  private frameBounds(): void {
+    if (this.bounds.isEmpty()) return;
+    const overall = this.bounds.getBoundingSphere(new THREE.Sphere());
+    const center = this.bounds.getCenter(new THREE.Vector3());
+    const right = new THREE.Vector3(0, 1, 0).cross(CAMERA_DIRECTION).normalize();
+    const up = CAMERA_DIRECTION.clone().cross(right);
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(FOV_DEGREES / 2));
+    const { min, max } = this.bounds;
+    let distance = 0;
+    for (const x of [min.x, max.x]) {
+      for (const y of [min.y, max.y]) {
+        for (const z of [min.z, max.z]) {
+          const corner = new THREE.Vector3(x, y, z).sub(center);
+          const depth = corner.dot(CAMERA_DIRECTION);
+          distance = Math.max(distance, depth + (Math.abs(corner.dot(right)) * FRAME_MARGIN) / (tanHalf * this.camera.aspect), depth + (Math.abs(corner.dot(up)) * FRAME_MARGIN) / tanHalf);
+        }
+      }
+    }
+    this.targetCenter.copy(center).negate();
+    this.targetDistance = distance;
+    this.viewRadius = overall.radius;
   }
 
   /** Jumps straight to the final view, for a lesson whose parts are all known up front. */
@@ -302,11 +346,18 @@ export class Stage {
         part.label ??= this.labels.appendChild(Object.assign(document.createElement('div'), { className: 'label' }));
         part.label.textContent = step.text;
         part.labelSide = step.side ?? 'above';
+        part.labelWidth = 0;
+        if (!part.labelRank) {
+          // It is invisible until now, so it starts at its spot rather than gliding there.
+          part.labelRank = ++this.labelCount;
+          part.labelGoal = part.labelShift = undefined;
+        }
         part.label.classList.add('visible');
         break;
       }
       case 'unlabel':
         part.label?.classList.remove('visible');
+        part.labelRank = 0;
         break;
     }
   }
@@ -328,6 +379,7 @@ export class Stage {
       part.target = 0;
       part.highlighted = false;
       part.label?.classList.remove('visible');
+      part.labelRank = 0;
     }
   }
 
@@ -352,6 +404,7 @@ export class Stage {
 
     const pulse = 0.34 + 0.12 * Math.sin(this.elapsed * 4);
     for (const part of this.parts.values()) this.updatePart(part, dt, pulse);
+    this.placeLabels(dt);
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -380,7 +433,7 @@ export class Stage {
     const beat = part.pulse ? 1 + part.pulse.amount * (0.5 + 0.5 * Math.sin(this.elapsed * part.pulse.speed * TAU)) : 1;
     part.content.scale.setScalar((0.9 + 0.1 * eased) * beat);
     part.content.visible = part.fade > 0;
-    if (!part.content.visible) return part.label && this.placeLabel(part);
+    if (!part.content.visible) return;
 
     for (const piece of part.pieces) {
       piece.mesh.material.opacity = eased * piece.finish.opacity * part.ghost;
@@ -388,7 +441,6 @@ export class Stage {
     }
     if (part.cut) this.updateCut(part, dt);
     if (part.stream) this.updateStream(part.stream);
-    if (part.label) this.placeLabel(part);
   }
 
   private updateCut(part: StagePart, dt: number): void {
@@ -413,24 +465,84 @@ export class Stage {
     stream.mesh.instanceMatrix.needsUpdate = true;
   }
 
-  private placeLabel(part: StagePart): void {
-    const canvas = this.renderer.domElement;
+  /** Where the label would sit on its own, in the label container's coordinates. */
+  private wantedLabelSpot(part: StagePart, width: number, height: number): void {
     this.projected.copy(part.localCenter).applyMatrix4(part.group.matrixWorld);
     const direction = part.labelSide === 'above' ? 1 : -1;
     this.projected.y += part.radius * direction;
     this.projected.project(this.camera);
-    const x = ((this.projected.x + 1) / 2) * canvas.clientWidth;
-    const y = ((1 - this.projected.y) / 2) * canvas.clientHeight;
-    const offset = part.labelSide === 'above' ? `calc(-100% - ${LABEL_GAP_PX}px)` : `${LABEL_GAP_PX}px`;
-    part.label!.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, ${offset})`;
+    const x = ((this.projected.x + 1) / 2) * width;
+    const y = ((1 - this.projected.y) / 2) * height;
+    part.labelWanted.x = x - part.labelWidth / 2;
+    part.labelWanted.y = part.labelSide === 'above' ? y - part.labelHeight - LABEL_GAP_PX : y + LABEL_GAP_PX;
+  }
+
+  /** Lays out all the labels together, because where one can go depends on the others. */
+  private placeLabels(dt: number): void {
+    const width = this.labels.clientWidth;
+    const height = this.labels.clientHeight;
+    if (width === 0 || height === 0) return;
+
+    const labelled: StagePart[] = [];
+    for (const part of this.parts.values()) {
+      if (!part.label) continue;
+      if (!part.labelWidth) {
+        part.labelWidth = part.label.offsetWidth;
+        part.labelHeight = part.label.offsetHeight;
+      }
+      this.wantedLabelSpot(part, width, height);
+      labelled.push(part);
+    }
+
+    const shown = labelled.filter(part => part.labelRank > 0).sort((a, b) => a.labelRank - b.labelRank);
+    const bounds = { left: LABEL_SPACING_PX, top: LABEL_SPACING_PX, right: width - LABEL_SPACING_PX, bottom: height - LABEL_SPACING_PX };
+    const size = (part: StagePart) => ({ width: part.labelWidth, height: part.labelHeight });
+    const offsetFromWanted = (part: StagePart, offset: LabelPosition) => ({ x: part.labelWanted.x + offset.x, y: part.labelWanted.y + offset.y });
+
+    const goals = layoutLabels(
+      shown.map(part => ({ ...part.labelWanted, ...size(part), held: part.labelGoal && offsetFromWanted(part, part.labelGoal) })),
+      bounds,
+      { gap: LABEL_SPACING_PX, hold: LABEL_HOLD_PX },
+    );
+    const ease = 1 - Math.exp(-LABEL_EASE * dt);
+    shown.forEach((part, index) => {
+      const goal = { x: goals[index].x - part.labelWanted.x, y: goals[index].y - part.labelWanted.y };
+      const shift = part.labelShift ?? goal;
+      part.labelGoal = goal;
+      part.labelShift = { x: shift.x + (goal.x - shift.x) * ease, y: shift.y + (goal.y - shift.y) * ease };
+    });
+
+    // Two labels can still cross while easing to new spots, so what is drawn gets resolved as well.
+    const drawn = layoutLabels(
+      shown.map(part => ({ ...offsetFromWanted(part, part.labelShift!), ...size(part) })),
+      bounds,
+      { gap: LABEL_SPACING_PX },
+    );
+    const spots = new Map(shown.map((part, index) => [part, drawn[index]]));
+    for (const part of labelled) {
+      const spot = spots.get(part) ?? offsetFromWanted(part, part.labelShift ?? { x: 0, y: 0 });
+      part.label!.style.transform = `translate(${spot.x.toFixed(1)}px, ${spot.y.toFixed(1)}px)`;
+    }
   }
 
   private fitCanvas(): void {
     const box = this.renderer.domElement.parentElement!.getBoundingClientRect();
     if (box.width === 0 || box.height === 0) return;
+    // Label text can be sized relative to its container, so measure again.
+    for (const part of this.parts.values()) part.labelWidth = 0;
     this.renderer.setSize(box.width, box.height, false);
     this.camera.aspect = box.width / box.height;
     this.camera.updateProjectionMatrix();
+    this.frameBounds();
+  }
+
+  /** Where a showing part currently is on the canvas, for the pointer. */
+  pointOf(id: string): { x: number; y: number } | undefined {
+    const part = this.parts.get(id);
+    if (!part || part.target === 0) return undefined;
+    const point = part.localCenter.clone().applyMatrix4(part.group.matrixWorld).project(this.camera);
+    const canvas = this.renderer.domElement;
+    return { x: ((point.x + 1) / 2) * canvas.clientWidth, y: ((1 - point.y) / 2) * canvas.clientHeight };
   }
 
   /** Clears the canvas, so an old frame cannot flash when the window next appears. */

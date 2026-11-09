@@ -2,6 +2,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { demoLesson } from '../shared/demo-lesson';
+import { contains } from '../shared/note';
 import { validateOverlayLesson, type OverlayLesson } from '../shared/lesson';
 import type { StreamItem } from '../shared/lesson-stream';
 import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/region';
@@ -52,6 +53,11 @@ const MAX_WAV_BYTES = 44 + 16000 * 2 * 65;
 const SEPARATE_COPY = Object.keys(process.env).some(name => name.startsWith('OVERLAY_'));
 /** Reinstalls the keyboard hook shortly after starting, to prove that works. */
 const RESTART_HOOK_ON_START = process.env.OVERLAY_RESTART_HOOK === '1';
+/** "drag" or "close": acts on the note by itself shortly after it appears. */
+const NOTE_TEST = process.env.OVERLAY_NOTE_TEST;
+const NOTE_TEST_DELAY_MS = 2000;
+const NOTE_POLL_MS = 40;
+let noteTestRan = false;
 const SHOW_IN_CAPTURE = process.env.OVERLAY_SHOW_IN_CAPTURE === '1';
 const FORCE_MUTED = process.env.OVERLAY_MUTED === '1';
 const LOG_REPORTS = process.env.OVERLAY_LOG === '1';
@@ -557,6 +563,62 @@ async function startCircleKeys(): Promise<boolean> {
   }
 }
 
+// The overlay ignores the mouse except while the pointer is over the note, so the rest of the
+// screen keeps working. Windows can only switch this for the whole window, hence the polling.
+let noteArea: Rect | null = null;
+let noteHeld = false;
+let noteClickable = false;
+let notePoll: NodeJS.Timeout | undefined;
+
+function updateNoteClicks(): void {
+  if (!overlay || overlay.isDestroyed()) return;
+  const cursor = screen.getCursorScreenPoint();
+  const bounds = overlay.getBounds();
+  const over = noteArea !== null && overlay.isVisible() && contains(noteArea, cursor.x - bounds.x, cursor.y - bounds.y);
+  const clickable = noteHeld || over;
+  if (clickable === noteClickable) return;
+  noteClickable = clickable;
+  overlay.setIgnoreMouseEvents(!clickable);
+}
+
+function setNoteArea(area: Rect | null): void {
+  noteArea = area;
+  if (area && !notePoll) notePoll = setInterval(updateNoteClicks, NOTE_POLL_MS);
+  if (!area && notePoll) {
+    clearInterval(notePoll);
+    notePoll = undefined;
+  }
+  updateNoteClicks();
+  if (area && NOTE_TEST && !noteTestRan) {
+    noteTestRan = true;
+    setTimeout(runNoteTest, NOTE_TEST_DELAY_MS);
+  }
+}
+
+/** Drags or closes the note with events sent only to this window, so the real mouse is untouched. */
+function runNoteTest(): void {
+  if (!overlay || !noteArea) return;
+  const send = (type: 'mouseDown' | 'mouseUp' | 'mouseMove', x: number, y: number, down: boolean) =>
+    overlay!.webContents.sendInputEvent({ type, x, y, button: 'left', clickCount: 1, modifiers: down ? ['leftbuttondown'] : [] });
+  if (NOTE_TEST === 'close') {
+    const x = noteArea.x + noteArea.width - 17;
+    const y = noteArea.y + 16;
+    send('mouseMove', x, y, false);
+    send('mouseDown', x, y, true);
+    send('mouseUp', x, y, false);
+    return;
+  }
+  const x = noteArea.x + 80;
+  const y = noteArea.y + 16;
+  log(`note at ${noteArea.x},${noteArea.y}`);
+  send('mouseMove', x, y, false);
+  send('mouseDown', x, y, true);
+  send('mouseMove', x - 150, y + 40, true);
+  send('mouseMove', x - 300, y + 80, true);
+  send('mouseUp', x - 300, y + 80, false);
+  setTimeout(() => log(`note dragged to ${noteArea?.x},${noteArea?.y}`), 400);
+}
+
 function showOverlay(): void {
   if (!overlay || overlay.isDestroyed()) return;
   // It appears on the screen you are using, then stays there for the rest of the answer.
@@ -597,7 +659,10 @@ function play(lesson: OverlayLesson): void {
 }
 
 function receiveItem(item: StreamItem): void {
-  if (item.kind === 'title') return log(`lesson title: ${item.title}`);
+  if (item.kind === 'title') {
+    overlay?.webContents.send('overlay:stream-title', item.title);
+    return log(`lesson title: ${item.title}`);
+  }
   if (!streamOpen) {
     streamOpen = true;
     spokenFirstLine = false;
@@ -838,6 +903,19 @@ function onOverlayReady(): void {
 function wireMessages(): void {
   ipcMain.on('overlay:ready', event => {
     if (isFrom(event, overlay)) onOverlayReady();
+  });
+  ipcMain.on('overlay:note-area', (event, area: Rect | null) => {
+    if (isFrom(event, overlay)) setNoteArea(area);
+  });
+  ipcMain.on('overlay:note-held', (event, held: unknown) => {
+    if (!isFrom(event, overlay)) return;
+    noteHeld = held === true;
+    updateNoteClicks();
+  });
+  ipcMain.on('overlay:note-close', event => {
+    if (!isFrom(event, overlay)) return;
+    log('note closed');
+    stopEverything();
   });
   ipcMain.on('overlay:finished', event => {
     if (!isFrom(event, overlay)) return;

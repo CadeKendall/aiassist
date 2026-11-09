@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DIAGRAM_EXAMPLE, INSTRUCTIONS } from '../electron/lesson-assistant';
-import { chartFrame, dataToBoard, edgePoint, formatTick, linkPath, linkTextCenter, niceTicks, pathThrough, readableColor, wrapText, type Axes, type Node } from '../shared/diagram';
+import { arrowFlowPath, arrowHead, chartFrame, dataToBoard, edgePoint, formatTick, linkPath, linkTextCenter, niceTicks, pathPieces, pathThrough, readableColor, trimPathEnd, wrapText, type Axes, type Node, type PathPiece, type Point } from '../shared/diagram';
 import { figureSchema, validateOverlayLesson, type LessonFigure } from '../shared/lesson';
 import { LessonStream } from '../shared/lesson-stream';
 
@@ -103,6 +103,68 @@ test('smooth curves still pass through every point', () => {
   assert.equal(curve.match(/C/g)?.length, 2);
   assert.match(curve, / 10 10C/);
   assert.match(curve, / 20 0$/);
+});
+
+const curveAt = (piece: PathPiece, t: number): Point => {
+  const [a, b, c] = piece;
+  return [0, 1].map(axis => (1 - t) ** 2 * a[axis] + 2 * (1 - t) * t * b[axis] + t ** 2 * c[axis]) as unknown as Point;
+};
+const lengthOf = (piece: PathPiece, from = 0, to = 1) => {
+  let total = 0;
+  for (let i = 0; i < 2000; i++) {
+    const a = curveAt(piece, from + ((to - from) * i) / 2000);
+    const b = curveAt(piece, from + ((to - from) * (i + 1)) / 2000);
+    total += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+  return total;
+};
+
+test('an arrow\'s moving dots stop behind the head, on a straight line', () => {
+  assert.equal(arrowFlowPath([[[0, 0], [40, 0]]]), 'M0 0L36.65 0');
+  const route = linkPath(box('a', 30, 50), box('b', 90, 50))!;
+  const flowEnd = Number(arrowFlowPath([[route.start, route.end]])!.split('L')[1].split(' ')[0]);
+  const headBase = arrowHead(route.end, route.start)[1][0];
+  assert.ok(flowEnd + 0.65 <= headBase + 0.01, 'the round end of the last dot stays behind the base');
+});
+
+test('moving dots start clear of the box the arrow leaves', () => {
+  for (const route of [linkPath(box('a', 30, 50), box('b', 90, 50))!, linkPath(box('a', 30, 50), box('b', 90, 50), 12)!]) {
+    assert.ok(route.start[0] - 40 > 0.65, 'a dot at the start does not reach the box');
+  }
+});
+
+test('a curved arrow is shortened along the curve, and stays on it', () => {
+  const piece: PathPiece = [[0, 0], [20, 40], [40, 0]];
+  const trimmed = trimPathEnd([piece], 10)![0];
+  assert.equal(trimmed.length, 3);
+  const end = trimmed[2];
+  // Find how far along the original curve the new end sits; it has to be on the curve.
+  let best = 0;
+  for (let t = 0; t <= 1; t += 1e-4) if (Math.hypot(curveAt(piece, t)[0] - end[0], curveAt(piece, t)[1] - end[1]) < Math.hypot(curveAt(piece, best)[0] - end[0], curveAt(piece, best)[1] - end[1])) best = t;
+  const on = curveAt(piece, best);
+  assert.ok(Math.hypot(on[0] - end[0], on[1] - end[1]) < 0.01);
+  assert.ok(Math.abs(lengthOf(piece, best) - 10) < 0.02);
+  // The kept part follows the same curve, so its midpoint is on it too.
+  const middle = curveAt(trimmed, 0.5);
+  const off = Math.min(...Array.from({ length: 2001 }, (_, i) => Math.hypot(curveAt(piece, i / 2000)[0] - middle[0], curveAt(piece, i / 2000)[1] - middle[1])));
+  assert.ok(off < 0.05);
+});
+
+test('a smooth arrow is shortened along its last curve', () => {
+  const pieces = pathPieces([[0, 0], [30, 20], [60, 0]], true);
+  const trimmed = trimPathEnd(pieces, 5)!;
+  assert.equal(trimmed.length, 2);
+  assert.equal(trimmed[1].length, 4);
+  assert.deepEqual(trimmed[0], pieces[0]);
+});
+
+test('shortening a path can use up its last stretch, or all of it', () => {
+  const corner: PathPiece[] = [[[0, 0], [10, 0]], [[10, 0], [10, 2]]];
+  const trimmed = trimPathEnd(corner, 5)!;
+  assert.equal(trimmed.length, 1);
+  assert.ok(Math.abs(trimmed[0][1][0] - 7) < 1e-6);
+  assert.equal(trimPathEnd(corner, 13), undefined);
+  assert.equal(arrowFlowPath([[[0, 0], [2, 0]]]), null);
 });
 
 test('axis numbers are round and stay inside the range', () => {

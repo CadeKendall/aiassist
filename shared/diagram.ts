@@ -123,34 +123,89 @@ export function linkTextCenter(start: Point, end: Point, control: Point | undefi
   return [middle[0] + normal[0] * clearance, middle[1] + normal[1] * clearance];
 }
 
-/** An SVG path through the points. Smooth curves pass through every point. */
-export function pathThrough(points: readonly Point[], smooth = false): string {
-  const [first, ...rest] = points;
-  let path = `M${round(first[0])} ${round(first[1])}`;
-  if (!smooth || points.length < 3) {
-    for (const point of rest) path += `L${round(point[0])} ${round(point[1])}`;
-    return path;
-  }
+/** One stretch of a path, including its own start: two points is a line, three a quadratic curve, four a cubic. */
+export type PathPiece = readonly Point[];
+
+/** The pieces of a path through the points. Smooth curves pass through every point. */
+export function pathPieces(points: readonly Point[], smooth = false): PathPiece[] {
+  const pieces: PathPiece[] = [];
   for (let i = 0; i < points.length - 1; i++) {
-    const before = points[Math.max(i - 1, 0)];
     const start = points[i];
     const end = points[i + 1];
+    if (!smooth || points.length < 3) {
+      pieces.push([start, end]);
+      continue;
+    }
+    const before = points[Math.max(i - 1, 0)];
     const after = points[Math.min(i + 2, points.length - 1)];
     const c1: Point = [start[0] + (end[0] - before[0]) / 6, start[1] + (end[1] - before[1]) / 6];
     const c2: Point = [end[0] - (after[0] - start[0]) / 6, end[1] - (after[1] - start[1]) / 6];
-    path += `C${round(c1[0])} ${round(c1[1])} ${round(c2[0])} ${round(c2[1])} ${round(end[0])} ${round(end[1])}`;
+    pieces.push([start, c1, c2, end]);
   }
+  return pieces;
+}
+
+/** The SVG path for a run of connected pieces. */
+export function piecesPath(pieces: readonly PathPiece[]): string {
+  const text = (point: Point) => `${round(point[0])} ${round(point[1])}`;
+  let path = `M${text(pieces[0][0])}`;
+  for (const piece of pieces) path += `${' LQC'[piece.length - 1]}${piece.slice(1).map(text).join(' ')}`;
   return path;
+}
+
+/** An SVG path through the points. Smooth curves pass through every point. */
+export function pathThrough(points: readonly Point[], smooth = false): string {
+  return piecesPath(pathPieces(points, smooth));
+}
+
+/** The part of a curve before `t`, which is still a curve of the same kind (de Casteljau). */
+function pieceBefore(piece: PathPiece, t: number): Point[] {
+  if (piece.length === 1) return [piece[0]];
+  const next = piece.slice(1).map((point, i): Point => [piece[i][0] + (point[0] - piece[i][0]) * t, piece[i][1] + (point[1] - piece[i][1]) * t]);
+  return [piece[0], ...pieceBefore(next, t)];
+}
+
+const TRIM_SAMPLES = 32;
+
+/** The path with `length` removed from its end, measured along the path. Undefined if nothing would be left. */
+export function trimPathEnd(pieces: readonly PathPiece[], length: number): PathPiece[] | undefined {
+  const kept = [...pieces];
+  let remaining = length;
+  while (kept.length > 0) {
+    const piece = kept[kept.length - 1];
+    let after = piece[piece.length - 1];
+    for (let i = TRIM_SAMPLES - 1; i >= 0; i--) {
+      const before = pieceBefore(piece, i / TRIM_SAMPLES)[piece.length - 1];
+      const step = Math.hypot(after[0] - before[0], after[1] - before[1]);
+      if (step > remaining) {
+        kept[kept.length - 1] = pieceBefore(piece, (i + 1 - remaining / step) / TRIM_SAMPLES);
+        return kept;
+      }
+      remaining -= step;
+      after = before;
+    }
+    kept.pop();
+  }
+  return undefined;
+}
+
+const HEAD_SPREAD = 0.45;
+// Half of the stroke-width of "#board .flow" in overlay.css: a round cap reaches this far past the end of its path.
+const FLOW_DOT_RADIUS = 0.65;
+
+/** The path for an arrow's moving dots, ending so the dots stop behind the head. Null if the arrow is too short for any. */
+export function arrowFlowPath(pieces: readonly PathPiece[], size = 3): string | null {
+  const kept = trimPathEnd(pieces, size * Math.cos(HEAD_SPREAD) + FLOW_DOT_RADIUS);
+  return kept ? piecesPath(kept) : null;
 }
 
 /** The three corners of an arrowhead at `tip`, pointing away from `from`. */
 export function arrowHead(tip: Point, from: Point, size = 3): Point[] {
   const angle = Math.atan2(tip[1] - from[1], tip[0] - from[0]);
-  const spread = 0.45;
   return [
     [tip[0], tip[1]],
-    [tip[0] - size * Math.cos(angle - spread), tip[1] - size * Math.sin(angle - spread)],
-    [tip[0] - size * Math.cos(angle + spread), tip[1] - size * Math.sin(angle + spread)],
+    [tip[0] - size * Math.cos(angle - HEAD_SPREAD), tip[1] - size * Math.sin(angle - HEAD_SPREAD)],
+    [tip[0] - size * Math.cos(angle + HEAD_SPREAD), tip[1] - size * Math.sin(angle + HEAD_SPREAD)],
   ];
 }
 

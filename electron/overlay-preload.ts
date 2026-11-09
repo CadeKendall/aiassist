@@ -7,6 +7,12 @@ const bridge: OverlayBridge = {
   ready: () => ipcRenderer.send('overlay:ready'),
   finished: () => ipcRenderer.send('overlay:finished'),
   report: report => ipcRenderer.send('overlay:report', report),
+  noteArea: area => ipcRenderer.send('overlay:note-area', area),
+  noteHeld: held => ipcRenderer.send('overlay:note-held', held),
+  closeNote: () => ipcRenderer.send('overlay:note-close'),
+  onStreamTitle: listener => {
+    ipcRenderer.on('overlay:stream-title', (_event, title: string) => listener(title));
+  },
   onPlay: listener => {
     ipcRenderer.on('overlay:play', (_event, lesson: OverlayLesson) => listener(lesson));
   },
