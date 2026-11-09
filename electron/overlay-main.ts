@@ -7,6 +7,7 @@ import type { StreamItem } from '../shared/lesson-stream';
 import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/region';
 import { cleanTranscript } from '../shared/wav';
 import { HoldDetector } from './hold-detector';
+import { HookWatchdog } from './hook-watchdog';
 import { loadSettings, saveSettings } from './settings';
 import { WhisperEngine } from './whisper';
 import { LessonAssistant, type AssistantResult } from './lesson-assistant';
@@ -34,12 +35,23 @@ const IMAGE_QUALITY = 85;
 const CIRCLE_PLACEHOLDER = 'What do you want to know about this?';
 const CIRCLE_QUESTION = 'Explain what I circled.';
 
+/** Lessons stay above a fullscreen app that comes to the front mid-lesson. */
+const KEEP_ON_TOP_MS = 1500;
+const HOOK_CHECK_MS = 3000;
+/** Held keys repeat. If the hook cannot see them being let go, the repeats stopping is the signal. */
+const TALK_REPEAT_SILENCE_MS = 1200;
+const TALK_CHECK_MS = 200;
+
 const MAX_RECORDING_MS = 60_000;
 const MIN_RECORDING_MS = 400;
 /** Sixteen-bit mono at Whisper's rate, for the longest recording, with some slack. */
 const MAX_WAV_BYTES = 44 + 16000 * 2 * 65;
 
 // Testing switches. Normal use sets none of these.
+/** Any switch makes this a separate copy, so a test cannot disturb the one you are using. */
+const SEPARATE_COPY = Object.keys(process.env).some(name => name.startsWith('OVERLAY_'));
+/** Reinstalls the keyboard hook shortly after starting, to prove that works. */
+const RESTART_HOOK_ON_START = process.env.OVERLAY_RESTART_HOOK === '1';
 const SHOW_IN_CAPTURE = process.env.OVERLAY_SHOW_IN_CAPTURE === '1';
 const FORCE_MUTED = process.env.OVERLAY_MUTED === '1';
 const LOG_REPORTS = process.env.OVERLAY_LOG === '1';
@@ -76,6 +88,12 @@ let circleDisplay: Electron.Display | undefined;
 let pendingImage: string | undefined;
 let holdDetector: HoldDetector | undefined;
 let stopHook: (() => void) | undefined;
+let restartHook: (() => void) | undefined;
+let lastHookKeyAt = 0;
+let awaitingHookProof = false;
+let talkPressedAt = 0;
+let lastTalkRepeatAt = 0;
+let talkWatch: ReturnType<typeof setInterval> | undefined;
 let voiceWindow: BrowserWindow | undefined;
 let whisper: WhisperEngine | undefined;
 /** requested: waiting for the microphone. listening: recording. finishing: turning it into text. */
@@ -104,7 +122,8 @@ let askShortcutTaken = false;
 
 // Speech with no click or key press in the page would otherwise be blocked.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-app.setPath('userData', path.join(app.getPath('appData'), 'aiassist-overlay'));
+const REAL_DATA = path.join(app.getPath('appData'), 'aiassist-overlay');
+app.setPath('userData', SEPARATE_COPY ? `${REAL_DATA}-test` : REAL_DATA);
 // Also the name of its entry in the Windows startup list.
 app.setAppUserModelId('AIAssist.Overlay');
 
@@ -112,8 +131,10 @@ const log = (message: string) => {
   if (LOG_REPORTS) console.log(`[overlay ${new Date().toISOString().slice(11, 23)}] ${message}`);
 };
 
+const displayUnderMouse = () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+
 /** The work area, not the full display, so the taskbar stays visible and usable. */
-const overlayBounds = () => screen.getPrimaryDisplay().workArea;
+const overlayBounds = () => displayUnderMouse().workArea;
 
 function askBounds() {
   const area = overlayBounds();
@@ -280,8 +301,26 @@ function beginTalking(): void {
   setStatus(null);
   stopLesson();
   voiceTimer = setTimeout(stopTalking, MAX_RECORDING_MS);
+  talkPressedAt = Date.now();
+  clearInterval(talkWatch);
+  talkWatch = setInterval(checkTalkRelease, TALK_CHECK_MS);
   voiceWindow.webContents.send('voice:start');
   log('voice: requested');
+}
+
+function onTalkShortcut(): void {
+  lastTalkRepeatAt = Date.now();
+  beginTalking();
+}
+
+/** For when the hook missed the press, as it does behind an elevated window, and so will miss the release. */
+function checkTalkRelease(): void {
+  if (voiceState !== 'requested' && voiceState !== 'listening') return clearInterval(talkWatch);
+  // A key the hook saw around the press means it is working, and will report the release itself.
+  if (lastHookKeyAt >= talkPressedAt - 500) return;
+  if (Date.now() - lastTalkRepeatAt < TALK_REPEAT_SILENCE_MS) return;
+  log('voice: release not seen by the hook; going by key repeat');
+  stopTalking();
 }
 
 function stopTalking(): void {
@@ -357,7 +396,7 @@ function beginCircle(): void {
   if (pendingImage && askWindow?.isVisible()) return;
   dismissAsk();
   clearHighlight();
-  circleDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  circleDisplay = displayUnderMouse();
   drawWindow.setBounds(circleDisplay.bounds);
   drawWindow.setIgnoreMouseEvents(false);
   // Changing mouse handling can drop capture exclusion, so this comes after it.
@@ -424,7 +463,7 @@ async function captureCircle(display: Electron.Display, bounds: Rect): Promise<s
 
 async function captureScreen(): Promise<Buffer> {
   const started = Date.now();
-  const { jpeg, size } = encodeImage(await photographDisplay(screen.getDisplayNearestPoint(screen.getCursorScreenPoint())));
+  const { jpeg, size } = encodeImage(await photographDisplay(displayUnderMouse()));
   log(`screen: captured ${size.width}x${size.height}, ${jpeg.length} bytes, in ${Date.now() - started} ms`);
   return jpeg;
 }
@@ -478,7 +517,15 @@ async function startCircleKeys(): Promise<boolean> {
     const endsTalking = (keycode: number) => keycode === UiohookKey.V || keycode === UiohookKey.Ctrl || keycode === UiohookKey.Alt;
     // Only the left keys: AltGr, used for typing on many keyboards, reports as Ctrl plus right Alt.
     const classify = (keycode: number) => (keycode === UiohookKey.Ctrl ? 'ctrl' : keycode === UiohookKey.Alt ? 'alt' : 'other');
+    const watchdog = new HookWatchdog(() => restartHook?.());
+    uIOhook.on('input', () => {
+      watchdog.noteEvent();
+      if (!awaitingHookProof) return;
+      awaitingHookProof = false;
+      log('keyboard hook: hearing input again');
+    });
     uIOhook.on('keydown', event => {
+      lastHookKeyAt = Date.now();
       if (event.keycode === UiohookKey.Escape) {
         cancelCircle();
         cancelTalking();
@@ -491,6 +538,18 @@ async function startCircleKeys(): Promise<boolean> {
     });
     uIOhook.start();
     stopHook = () => uIOhook.stop();
+    restartHook = () => {
+      try {
+        detector.reset();
+        uIOhook.stop();
+        uIOhook.start();
+        awaitingHookProof = true;
+        log('keyboard hook: reinstalled');
+      } catch (error) {
+        console.error('Could not reinstall the keyboard hook:', error);
+      }
+    };
+    setInterval(() => watchdog.check(powerMonitor.getSystemIdleTime()), HOOK_CHECK_MS);
     return true;
   } catch (error) {
     console.error('Could not start the keyboard hook:', error);
@@ -500,7 +559,12 @@ async function startCircleKeys(): Promise<boolean> {
 
 function showOverlay(): void {
   if (!overlay || overlay.isDestroyed()) return;
-  overlay.setBounds(overlayBounds());
+  // It appears on the screen you are using, then stays there for the rest of the answer.
+  if (!overlay.isVisible()) {
+    // Moving between screens with different scaling takes two tries to come out the right size.
+    overlay.setBounds(overlayBounds());
+    overlay.setBounds(overlayBounds());
+  }
   applyCapturePolicy(overlay);
   overlay.showInactive();
   overlay.moveTop();
@@ -719,6 +783,12 @@ function trayMenu(): Menu {
   ]);
 }
 
+/** A fullscreen app that comes to the front can cover a lesson, so this lifts it back up. */
+function keepOverlayOnTop(): void {
+  // The question box and the circling layer belong above the overlay.
+  if (overlay?.isVisible() && !askWindow?.isVisible() && !drawWindow?.isVisible()) overlay.moveTop();
+}
+
 function createTray(): Tray {
   // A plain dot, drawn here so there is no image file to ship yet.
   const size = 16;
@@ -746,6 +816,7 @@ const isFrom = (event: IpcMainEvent, window: BrowserWindow | undefined) =>
 
 function onOverlayReady(): void {
   rendererReady = true;
+  if (RESTART_HOOK_ON_START) setTimeout(() => restartHook?.(), 1000);
   if (SET_START_WITH_WINDOWS) {
     setStartWithWindows(SET_START_WITH_WINDOWS === '1');
     app.quit();
@@ -809,7 +880,7 @@ function wireMessages(): void {
   });
 }
 
-if (!app.requestSingleInstanceLock()) {
+if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   // Launching it again while it is running opens the question box.
@@ -836,7 +907,7 @@ if (!app.requestSingleInstanceLock()) {
       onFinished: finishQuestion,
     });
 
-    whisper = new WhisperEngine({ directory: path.join(app.getPath('userData'), 'whisper') });
+    whisper = new WhisperEngine({ directory: path.join(REAL_DATA, 'whisper') });
     assistant.warmUp();
     wireMessages();
     overlay = createOverlay();
@@ -846,17 +917,22 @@ if (!app.requestSingleInstanceLock()) {
     tray = createTray();
     askShortcutTaken = !registerShortcut(ASK_SHORTCUT, () => openAsk());
     // Letting go is only visible through the hook, so talking needs it as well.
-    if (await startCircleKeys()) registerShortcut(TALK_SHORTCUT, beginTalking);
+    if (await startCircleKeys()) registerShortcut(TALK_SHORTCUT, onTalkShortcut);
     else setStatus('Circling and talking are unavailable: the keyboard hook could not start.', STATUS_MS);
     registerShortcut(REPLAY_SHORTCUT, () => play(lastLesson));
     registerShortcut(STOP_SHORTCUT, stopEverything);
     registerShortcut(MUTE_SHORTCUT, toggleMute);
     registerShortcut(SCREEN_SHORTCUT, toggleSeeScreen);
     registerShortcut(QUIT_SHORTCUT, () => app.quit());
-    screen.on('display-metrics-changed', () => overlay?.setBounds(overlayBounds()));
+    screen.on('display-metrics-changed', () => {
+      if (overlay) overlay.setBounds(screen.getDisplayMatching(overlay.getBounds()).workArea);
+    });
+    setInterval(keepOverlayOnTop, KEEP_ON_TOP_MS);
     powerMonitor.on('resume', () => {
       if (overlay) applyCapturePolicy(overlay);
+      restartHook?.();
     });
+    powerMonitor.on('unlock-screen', () => restartHook?.());
     powerMonitor.on('lock-screen', () => {
       holdDetector?.reset();
       cancelCircle();
