@@ -57,6 +57,11 @@ const SCREEN_FILE = process.env.OVERLAY_SCREEN_FILE;
 /** Saves one real capture here and quits, without asking anything. */
 const SAVE_SCREEN_TO = process.env.OVERLAY_SAVE_SCREEN;
 const EXIT_AFTER_MS = Number(process.env.OVERLAY_EXIT_AFTER_MS) || 0;
+/** Sets the startup option to 1 or 0 and quits, for the install script. */
+const SET_START_WITH_WINDOWS = process.env.OVERLAY_START_WITH_WINDOWS;
+
+/** Started by Windows at login rather than by you, so it should stay quiet. */
+const STARTED_AT_LOGIN = process.argv.includes('--at-login');
 
 let overlay: BrowserWindow | undefined;
 let muted = false;
@@ -100,6 +105,8 @@ let askShortcutTaken = false;
 // Speech with no click or key press in the page would otherwise be blocked.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.setPath('userData', path.join(app.getPath('appData'), 'aiassist-overlay'));
+// Also the name of its entry in the Windows startup list.
+app.setAppUserModelId('AIAssist.Overlay');
 
 const log = (message: string) => {
   if (LOG_REPORTS) console.log(`[overlay ${new Date().toISOString().slice(11, 23)}] ${message}`);
@@ -687,6 +694,19 @@ function toggleSeeScreen(): void {
   settingChanged(seeScreen ? 'Questions now include your screen.' : 'Screen off. Only circled areas are sent.');
 }
 
+const loginItem = () => ({ path: process.execPath, args: [path.join(__dirname, 'overlay-main.cjs'), '--at-login'] });
+const startsWithWindows = () => app.getLoginItemSettings(loginItem()).openAtLogin;
+
+function setStartWithWindows(on: boolean): void {
+  app.setLoginItemSettings({ ...loginItem(), openAtLogin: on });
+  log(`start with Windows: ${startsWithWindows()}`);
+}
+
+function toggleStartWithWindows(): void {
+  setStartWithWindows(!startsWithWindows());
+  settingChanged(startsWithWindows() ? 'It will start with Windows.' : 'It will no longer start with Windows.');
+}
+
 function trayMenu(): Menu {
   return Menu.buildFromTemplate([
     { label: 'Ask (Ctrl+Alt+A)', click: () => openAsk() },
@@ -694,6 +714,7 @@ function trayMenu(): Menu {
     { label: 'Stop (Ctrl+Alt+X)', click: stopEverything },
     { label: 'Mute speech (Ctrl+Alt+M)', type: 'checkbox', checked: muted, click: toggleMute },
     { label: 'Include my screen with questions (Ctrl+Alt+S)', type: 'checkbox', checked: seeScreen, click: toggleSeeScreen },
+    { label: 'Start with Windows', type: 'checkbox', checked: startsWithWindows(), click: toggleStartWithWindows },
     { label: 'Quit (Ctrl+Alt+Q)', click: () => app.quit() },
   ]);
 }
@@ -725,7 +746,10 @@ const isFrom = (event: IpcMainEvent, window: BrowserWindow | undefined) =>
 
 function onOverlayReady(): void {
   rendererReady = true;
-  if (SAVE_SCREEN_TO) {
+  if (SET_START_WITH_WINDOWS) {
+    setStartWithWindows(SET_START_WITH_WINDOWS === '1');
+    app.quit();
+  } else if (SAVE_SCREEN_TO) {
     void captureScreen().then(jpeg => writeFile(SAVE_SCREEN_TO, jpeg)).finally(() => app.quit());
   } else if (VOICE_FILE_ON_START) {
     voiceState = 'finishing';
@@ -737,7 +761,7 @@ function onOverlayReady(): void {
   } else if (QUESTION_ON_START) void submitQuestion(QUESTION_ON_START);
   else if (PLAY_DEMO_ON_START) play(validateOverlayLesson(demoLesson));
   else if (askShortcutTaken) setStatus('Another app is using Ctrl+Alt+A. Right-click the tray dot to ask.', STATUS_MS);
-  else setStatus('Press Ctrl+Alt+A to ask anything.', WELCOME_MS);
+  else if (!STARTED_AT_LOGIN) setStatus('Press Ctrl+Alt+A to ask anything.', WELCOME_MS);
 }
 
 function wireMessages(): void {

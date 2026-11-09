@@ -1,25 +1,40 @@
-# Handoff: AI Assist
+# Handoff: AI Assist overlay
 
-## What the user wants
-A local Windows visual learning app inspired by HeyClicky, using Codex on request to produce interactive 3D models, charts and diagrams. The user wants the visible app name to be AI Assist.
+## What this is
+A local Windows explainer with no app window. Ask by voice, typing or circling part of the screen, and a narrated lesson appears over the desktop as captions plus a live 3D model or 2D diagram, then disappears. It studies how HeyClicky behaves but is original code. AI comes through the user's existing Codex CLI login.
+
+The older windowed "workbench" Codex built (`src/`, `electron/main.ts`, `npm start`) is not the product. It is still in the repo but is not being developed.
 
 ## Where things stand
-Project: C:/Users/Temp/aiassist. Launch with Launch.cmd. Electron, React, Three.js and the installed Codex app-server provide the app. AI rendering instructions are validated JSON; model-generated JavaScript is not executed. Lessons and conversations can be saved.
+Branch `overlay-prototype`, not pushed. Working: all three ways to ask, screen awareness, streamed 3D and 2D lessons, mute, tray menu, Start Menu entry and start with Windows. The user runs it during lectures.
 
-Live tests previously verified exact chart data, follow-up edits, thread resumption, and a real desktop 3D generation and selected-part edit. A renderer agent reported chart/table height clipping and was interrupted before confirming a fix. Inspect the current files before assuming its final state.
+Timing on this machine (Iris Xe), first question after launch: Whisper about 3 s, then the first spoken line 4 to 9 s later.
 
-## Next step
-Review the AI Assist rename, rebuild the app, confirm existing lessons remain accessible, and inspect chart/table clipping. The user asked for a handoff file in this project folder.
+## How it fits together
+- `electron/overlay-main.ts`: main process, windows, hotkeys, capture, tray.
+- `electron/lesson-assistant.ts`: Codex app-server over stdio, and the instructions Codex gets.
+- `shared/lesson.ts`, `shared/lesson-stream.ts`: the lesson format, checked one piece at a time as it is written. Lessons are data; nothing in them is executed.
+- `overlay/stage.ts` (Three.js), `overlay/board.ts` and `shared/diagram.ts` (2D SVG), `overlay/narrator.ts` (speech), `overlay/main.ts` (plays the lesson).
+- `electron/whisper.ts`: local speech recognition, downloaded on first use into `%APPDATA%\aiassist-overlay\whisper`.
 
-## Decisions that must survive
-- Preserve the Codex CLI executable, protocol identifiers, and login integration: these are functional dependencies.
-- Do not incorporate proprietary HeyClicky binaries or scripts.
-- Local rendering is illustrative, not a physical simulation or production CAD.
+## Rules that must survive
+- Study HeyClicky, then write original code. Do not copy its code, prompts, shaders or assets, bypass its login or billing, use its servers, or read its `auth.bin` or history. Research stays outside this repo, in `C:/Users/Temp/heyclicky-research`.
+- Codex runs read-only with no tools. Never execute anything a lesson contains.
+- The microphone is on only while the talk keys are held.
+- A picture of the screen is sent only with a question, and Ctrl+Alt+S turns that off.
 
-## Files and existing work
-- src/App.tsx: user interface.
-- src/SceneView.tsx: renderer.
-- electron/assistant-backend.ts: app-server connection.
-- shared/scene.ts: validation and drawing tools.
-- README.md and PLAN.md: setup and design.
-- C:/Users/Temp/heyclicky-research/findings.md: prior research.
+## Testing
+`npm run build:overlay`, then `npm test`. `scripts/check-overlay.ps1 -OutDir <existing folder>` checks click-through, focus and capture exclusion.
+
+The user is often using this computer, sometimes in a lecture. So tests should not take over the keyboard or mouse, and should run muted:
+- `OVERLAY_MUTED=1` silences speech. `OVERLAY_LOG=1` logs to stdout. `OVERLAY_EXIT_AFTER_MS` ends the run.
+- `OVERLAY_VOICE_FILE` runs a WAV through Whisper as if spoken. `OVERLAY_QUESTION` asks a typed question at startup.
+- `OVERLAY_SCREEN_FILE` replaces the screen with a made-up image. **Use it for every live run**, or a test sends the real desktop to Codex.
+- `OVERLAY_LESSON_FILE` plays a saved lesson without Codex. `OVERLAY_SHOW_IN_CAPTURE=1` makes the overlay visible to screenshots.
+
+## Not done or not verified
+- Multiple monitors and fullscreen apps. The overlay only draws on the primary display.
+- Recovery if the keyboard hook silently dies. HeyClicky has a watchdog for this.
+- Not tested with real key presses or sound: Ctrl+Alt+M, Ctrl+Alt+S, real speech timing, and interrupting a lesson while it is being written.
+- Long sessions: every screen picture stays in the conversation, which may slow answers.
+- It runs from this folder, so moving the folder breaks the shortcut. Run `scripts/install-windows.ps1` again afterward. There is no packaged installer.

@@ -10,6 +10,7 @@
     "start": "electron .",
     "build:overlay": "tsc --noEmit && node scripts/build-overlay.mjs",
     "overlay": "electron dist-electron/overlay-main.cjs",
+    "install:windows": "powershell -ExecutionPolicy Bypass -File scripts/install-windows.ps1",
     "dev": "vite --host 127.0.0.1",
     "test": "tsx --test tests/*.test.ts",
     "test:ui": "playwright test",

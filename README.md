@@ -1,15 +1,20 @@
 # AI Assist
 
-A local Windows visual-learning workbench: ask Codex for a 3D explanation, numerical chart or diagram, select a part, then ask a follow-up. This is an original implementation. It does not bundle HeyClicky binaries or drawing scripts.
+A local Windows explainer with no app window: ask out loud, by typing or by circling part of your screen, and the answer appears over your desktop as narration, captions and a live model or diagram. This is an original implementation. It does not bundle HeyClicky binaries or drawing scripts.
 
-## No-window overlay (prototype)
+## Getting started
 
-This is the product direction: no app window, just the explanation and a live 3D model on your desktop. It lives in `overlay/` and `electron/overlay-main.ts`, separate from the older windowed workbench described below.
+Set it up once, in this folder:
 
 ```
+npm install
 npm run build:overlay
-npm run overlay
+npm run install:windows
 ```
+
+That adds **AI Assist** to the Start Menu and starts it with Windows, so you never need a terminal again. Untick **Start with Windows** in the tray menu if you'd rather start it yourself, or run `scripts/install-windows.ps1 -Remove` to undo both. Double-clicking `Launch.cmd` also starts it. Opening it while it is already running opens the question box. It runs from this folder, so if you move the folder, run `npm run install:windows` again.
+
+## Using it
 
 It runs in the background with no window. Press **Ctrl+Alt+A**, type a question and press Enter. Codex writes a lesson, which plays as speech, captions and either a 3D model or a 2D diagram or graph, then hides itself. Clicks pass through the overlay, and it stays out of screenshots.
 
@@ -27,11 +32,9 @@ It uses your existing Codex CLI login (`codex login`). Codex runs read-only with
 
 To check how Windows sees the overlay, run `scripts/check-overlay.ps1 -OutDir <folder>`. It takes a screenshot of your screen and saves it in that folder.
 
-## Open the app
+## The older windowed workbench
 
-Double-click **Launch.cmd** in this folder. Keep the folder intact: this development build uses its local Electron runtime and dependencies.
-
-For a fresh checkout, install Node.js and the Codex CLI, sign in with `codex login`, then run:
+Everything below describes the earlier windowed app, which is still in this repo but is no longer being developed. Install Node.js and the Codex CLI, sign in with `codex login`, then run:
 
 ```
 npm install
