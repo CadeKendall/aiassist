@@ -17,14 +17,14 @@ export const BACKDROP_ID = 'backdrop';
 export const materialSchema = z.enum(['plastic', 'metal', 'matte', 'rubber', 'glass', 'glow']);
 const path3d = z.array(vec3).min(2).max(60);
 const point2d = z.tuple([coordinate, coordinate]);
-const outline = z.array(point2d).min(3).max(120);
+const outline = z.array(point2d).min(3).max(400);
 
 const placement = {
   id,
   color,
   position: vec3,
   /** Degrees, applied X then Y then Z. */
-  rotation: vec3.optional(),
+  rotation: z.tuple([finite.min(-360).max(360), finite.min(-360).max(360), finite.min(-360).max(360)]).optional(),
   material: materialSchema.optional(),
   /** An earlier part this one is attached to. Its position is then relative, and it moves with it. */
   parent: id.optional(),
@@ -171,6 +171,8 @@ const stepSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('pulse'), part: id, amount: finite.min(0).max(1), speed: motionSpeed }),
   z.strictObject({ op: z.literal('follow'), part: id, path: path3d, speed: finite.min(0).max(5) }),
   z.strictObject({ op: z.literal('stop'), part: id }),
+  /** Moves through poses [x, y, z, rotX, rotY, rotZ] in time, so linked parts can stay exactly in step. */
+  z.strictObject({ op: z.literal('animate'), part: id, period: finite.min(0.2).max(30), frames: z.array(z.tuple([coordinate, coordinate, coordinate, finite.min(-7200).max(7200), finite.min(-7200).max(7200), finite.min(-7200).max(7200)])).min(2).max(200), loop: z.boolean().optional() }),
   /** Makes a part see-through, to show what is inside it. */
   z.strictObject({ op: z.literal('ghost'), part: id, opacity: finite.min(0).max(1).optional() }),
   z.strictObject({ op: z.literal('solid'), part: id }),

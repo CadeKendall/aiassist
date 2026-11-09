@@ -5,13 +5,13 @@ import type { LaidOut } from '../layout';
 export const label = z.string().min(1).max(40);
 export const ident = z.string().regex(/^[a-zA-Z0-9_]{1,24}$/);
 
-export interface Form {
+export interface Form<Built = LaidOut> {
   name: string;
   /** The fields and ids, as the model is told them. */
   doc: string;
   /** Sample arguments, which the tests build. */
   sample: unknown;
-  build(args: unknown): LaidOut | undefined;
+  build(args: unknown): Built | undefined;
   /** Why these arguments cannot be drawn, for the log. */
   explain(args: unknown): string;
 }
@@ -64,7 +64,7 @@ function check<S extends z.ZodType>(schema: S, args: unknown): ReturnType<S['saf
 }
 
 /** Checks a form's arguments before drawing. Bad arguments give nothing rather than a broken picture. */
-export function form<S extends z.ZodType>(name: string, doc: string, schema: S, sample: z.input<S>, draw: (args: z.output<S>) => LaidOut): Form {
+export function form<S extends z.ZodType, Built = LaidOut>(name: string, doc: string, schema: S, sample: z.input<S>, draw: (args: z.output<S>) => Built): Form<Built> {
   return {
     name,
     doc,

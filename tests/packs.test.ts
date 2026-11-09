@@ -7,6 +7,7 @@ import { amortize, bondPrice, breakEvenUnits, compounded, equilibrium, internalR
 import { COMPLEXITIES, curveUpTo, hashBucket } from '../shared/packs/coding';
 import { money } from '../shared/packs/kit';
 import { chunkCount, requestCosts, roughTokens, withTemperature } from '../shared/packs/llm';
+import { amplification, beamMoment, beamReactions, beamShear, bucklingShape, carnotEfficiency, carnotHeatPumpCop, cycleEfficiency, cycleStates, eulerLoad, fatigueLife, fitOf, freeResponse, mohr, quantity, resultant, sectionProperties, venturi, vibration, wallConduction, type Beam } from '../shared/packs/mechanical';
 import { INSTRUCTIONS } from '../electron/lesson-assistant';
 import { STRESS } from './pack-stress';
 
@@ -237,6 +238,111 @@ test('LLM helpers', () => {
   assert.equal(chunkCount(400, 500, 100), 1);
   close(requestCosts({ requests: 1000, input: 1000, output: 1000, inputPrice: 3, outputPrice: 15 }).total, 18);
   close(requestCosts({ requests: 1000, input: 1000, output: 0, inputPrice: 3, outputPrice: 15, cachedPercent: 50, cachedPrice: 1 }).total, 2);
+});
+
+test('forces add up as vectors', () => {
+  const net = resultant([{ magnitude: 3, angle: 0 }, { magnitude: 4, angle: 90 }]);
+  close(net.magnitude, 5);
+  close(net.angle, 53.13);
+  close(resultant([{ magnitude: 7, angle: 30 }, { magnitude: 7, angle: 210 }]).magnitude, 0, 1e-9);
+});
+
+test('beams match standard results', () => {
+  const center: Beam = { support: 'simple', length: 10, loads: [{ force: 10, at: 5 }], distributed: 0 };
+  close(beamReactions(center).left, 5);
+  close(beamMoment(center, 5), 25);
+  close(beamMoment(center, 10), 0, 1e-9);
+  close(beamShear(center, 2), 5);
+  close(beamShear(center, 8), -5);
+  const uniform: Beam = { support: 'simple', length: 8, loads: [], distributed: 3 };
+  close(beamMoment(uniform, 4), (3 * 8 * 8) / 8);
+  const cantilever: Beam = { support: 'cantilever', length: 4, loads: [{ force: 5, at: 4 }], distributed: 0 };
+  close(beamReactions(cantilever).wallMoment, 20);
+  close(beamMoment(cantilever, 0), -20);
+  close(beamMoment(cantilever, 4), 0, 1e-9);
+  close(beamShear(cantilever, 3.9), 5);
+});
+
+test("Mohr's circle matches a worked example", () => {
+  const circle = mohr(100, 0, 0);
+  close(circle.major, 100);
+  close(circle.minor, 0);
+  close(circle.radius, 50);
+  close(mohr(0, 0, 40).radius, 40);
+  close(mohr(0, 0, 40).angle, 45);
+});
+
+test('ideal cycles match the textbook efficiencies', () => {
+  close(cycleEfficiency('otto', 8, 2, 1.4), 0.5647, 1e-3);
+  close(cycleEfficiency('diesel', 18, 2, 1.4), 0.6316, 1e-3);
+  close(cycleEfficiency('brayton', 10, 2, 1.4), 0.482, 1e-3);
+  for (const cycle of ['otto', 'diesel', 'brayton'] as const) {
+    const [a, b, c, d] = cycleStates(cycle, 8, 2, 1.4);
+    close(a.p * a.v ** 1.4, b.p * b.v ** 1.4, 1e-6);
+    close(c.p * c.v ** 1.4, d.p * d.v ** 1.4, 1e-6);
+    close(cycle === 'brayton' ? d.p : d.v, 1, 1e-6);
+  }
+});
+
+test('heat engines and pumps match the Carnot limits', () => {
+  close(carnotEfficiency(226.85, 26.85), 0.4, 1e-6);
+  close(carnotHeatPumpCop(26.85, -3.15), 10, 1e-6);
+});
+
+test('a mass on a spring matches known answers', () => {
+  const light = vibration(1, 100, 2);
+  close(light.natural, 10);
+  close(light.ratio, 0.1);
+  assert.equal(light.regime, 'under');
+  assert.equal(vibration(1, 100, 20).regime, 'critical');
+  assert.equal(vibration(1, 100, 50).regime, 'over');
+  for (const ratio of [0, 0.1, 1, 3]) close(freeResponse(10, ratio, 0), 1, 1e-9);
+  close(freeResponse(10, 0, Math.PI / 10), -1, 1e-9);
+  close(amplification(1, 0.1), 5);
+  close(amplification(0, 0.3), 1);
+});
+
+test('pipe flow, sections, fatigue, conduction, fits and buckling match known answers', () => {
+  const flow = venturi(100, 50, 2, 300, 1000);
+  close(flow.v2, 8);
+  close(flow.p2, 270);
+  close(sectionProperties({ shape: 'rectangle', width: 100, height: 200 }).inertia, 66666666.67, 1);
+  close(sectionProperties({ shape: 'circle', diameter: 100 }).inertia, 4908738.5, 1);
+  close(sectionProperties({ shape: 'i_beam', width: 100, height: 200, flange: 10, web: 100 }).inertia, 66666666.67, 1);
+  close(sectionProperties({ shape: 'tube', diameter: 100, wall: 50 / 2 }).area, Math.PI * 1875, 1e-6);
+  const steel = fatigueLife(600);
+  close(steel.limit, 300);
+  close(steel.cyclesAt(540), 1000, 1e-6);
+  close(steel.cyclesAt(300.000001), 1e6, 100);
+  assert.equal(steel.cyclesAt(299), Infinity);
+  close(fatigueLife(2000).limit, 700);
+  const wall = wallConduction([{ thickness: 0.1, conductivity: 1 }, { thickness: 0.1, conductivity: 0.5 }], 30, 0);
+  close(wall.flux, 100);
+  assert.deepEqual(wall.temperatures.map(value => Math.round(value)), [30, 20, 0]);
+  assert.deepEqual(fitOf([0, 21], [-20, -7]), { tightest: 7, loosest: 41, kind: 'Clearance' });
+  assert.equal(fitOf([0, 10], [20, 30]).kind, 'Interference');
+  assert.equal(fitOf([0, 10], [5, 15]).kind, 'Transition');
+  close(eulerLoad(200, 1e6, 2, 'pinned_pinned'), 493.48, 0.01);
+  close(eulerLoad(200, 1e6, 2, 'fixed_free'), 493.48 / 4, 0.01);
+  close(eulerLoad(200, 1e6, 2, 'fixed_fixed'), 493.48 * 4, 0.01);
+});
+
+test('a buckled column is held where its ends are held', () => {
+  close(bucklingShape('pinned_pinned', 0), 0, 1e-9);
+  close(bucklingShape('pinned_pinned', 1), 0, 1e-9);
+  close(bucklingShape('fixed_free', 0), 0, 1e-9);
+  close(bucklingShape('fixed_free', 1), 1, 1e-9);
+  close(bucklingShape('fixed_fixed', 1), 0, 1e-9);
+  close(bucklingShape('fixed_pinned', 0), 0, 1e-9);
+  close(bucklingShape('fixed_pinned', 1), 0, 1e-3);
+});
+
+test('quantities read cleanly at every size', () => {
+  assert.equal(quantity(66666666.67, 'mm⁴'), '6.67×10⁷ mm⁴');
+  assert.equal(quantity(0.00005), '5×10⁻⁵');
+  assert.equal(quantity(1234.5, 'N'), '1,230 N');
+  assert.equal(quantity(0), '0');
+  assert.equal(quantity(0.1 + 0.2), '0.3');
 });
 
 test('the format text is reasonably small', () => {

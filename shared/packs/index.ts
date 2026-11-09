@@ -3,8 +3,9 @@ import { CODING } from './coding';
 import { FINANCE } from './finance';
 import type { Form } from './form';
 import { LLM } from './llm';
+import { MECHANICAL } from './mechanical';
 
-export const PACKS: Record<string, Form[]> = { Finance: FINANCE, Coding: CODING, 'LLM use': LLM };
+export const PACKS: Record<string, Form[]> = { Finance: FINANCE, Coding: CODING, 'LLM use': LLM, 'Mechanical engineering': MECHANICAL };
 
 export const FORMS = new Map<string, Form>(Object.values(PACKS).flat().map(entry => [entry.name, entry]));
 

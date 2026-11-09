@@ -1,5 +1,6 @@
 import { layOut, type LaidOut, type Role } from './layout';
 import { buildForm, formProblem } from './packs/index';
+import { assemblyProblem, buildAssembly, leaveAndEnter, stageFromWords, type Assembly } from './assemblies/index';
 import { isDuplicate, repairFigure, repairPart } from './model-repair';
 import { diagramSchema, figureProblem, figureSchema, lineSchema, partSchema, rootRadius, validateOverlayLesson, type LessonFigure, type LessonLine, type LessonPart, type OverlayLesson } from './lesson';
 
@@ -47,6 +48,9 @@ export class LessonStream {
   private firstStepsShown = false;
   /** A ready-made picture is complete, so anything drawn by hand would land on top of it. */
   private usedForm = false;
+  /** A ready-made 3D model, and the stage it is at. */
+  private assembly?: Assembly;
+  private stage?: string;
 
   get lineCount(): number {
     return this.lines.length;
@@ -95,6 +99,7 @@ export class LessonStream {
     if ('part' in record) return this.withEarlyReveal(this.readPart(record.part));
     if ('figure' in record) return this.withEarlyReveal(this.readFigure(record.figure));
     if ('diagram' in record) return this.withEarlyReveal(this.readDiagram(record.diagram));
+    if ('model' in record) return this.withEarlyReveal(this.readModel(record.model));
     if (typeof record.title === 'string' && !this.title) {
       this.title = record.title.trim().slice(0, MAX_TITLE);
       return this.title ? [{ kind: 'title', title: this.title }] : [];
@@ -105,7 +110,7 @@ export class LessonStream {
   private readPart(value: unknown): StreamItem[] {
     const parsed = partSchema.safeParse(value);
     // A model and a diagram would land on top of each other, so the first one written wins.
-    if (!parsed.success || this.parts.length >= MAX_PARTS || this.figures.size > 0) return [];
+    if (!parsed.success || this.parts.length >= MAX_PARTS || this.figures.size > 0 || this.assembly) return [];
     if (parsed.data.parent && !this.ids.has(parsed.data.parent)) return [];
     if (isDuplicate(parsed.data, this.parts)) return [];
     const part = repairPart(parsed.data, this.parts);
@@ -115,6 +120,35 @@ export class LessonStream {
     this.parts.push(part);
     this.unrevealed.set(part.id, 0);
     return [{ kind: 'part', part }];
+  }
+
+  private readModel(value: unknown): StreamItem[] {
+    if (this.parts.length > 0 || this.figures.size > 0) return [];
+    const built = buildAssembly(value);
+    if (!built) return [{ kind: 'problem', message: assemblyProblem(value) }];
+    this.assembly = built;
+    for (const part of built.parts) {
+      this.ids.add(part.id);
+      this.parts.push(part);
+      if (!built.hidden.includes(part.id)) this.unrevealed.set(part.id, 1);
+    }
+    return built.parts.map(part => ({ kind: 'part', part }));
+  }
+
+  /** Steps to take the model to a stage, or none if it is there already. */
+  private enterStage(next: string, say?: string): LessonLine['steps'] {
+    if (!this.assembly || next === this.stage) return [];
+    const steps = leaveAndEnter(this.assembly, this.stage, next, say);
+    this.stage = next;
+    return steps;
+  }
+
+  private stageSteps(say: string, written: unknown): LessonLine['steps'] {
+    if (!this.assembly) return [];
+    const asked = Array.isArray(written) ? (written.find(step => (step as { op?: unknown } | null)?.op === 'phase') as { name?: unknown } | undefined)?.name : undefined;
+    const known = typeof asked === 'string' && asked in this.assembly.stages ? asked : undefined;
+    const fromWords = this.lines.length > 0 ? stageFromWords(this.assembly, say, this.stage) : undefined;
+    return this.enterStage(known ?? fromWords ?? this.assembly.idle, say);
   }
 
   private readFigure(value: unknown): StreamItem[] {
@@ -166,6 +200,7 @@ export class LessonStream {
     const reveal = this.revealer(steps);
     for (const part of [...this.unrevealed.keys()]) reveal(part);
     if (this.nodes.length) reveal(this.nodes[0]);
+    if (this.assembly && !this.stage) steps.push(...this.enterStage(this.assembly.idle));
     if (!this.firstStepsShown && this.stepped.length) {
       this.firstStepsShown = true;
       this.stepped.slice(0, this.stepBatch()).forEach(reveal);
@@ -186,7 +221,7 @@ export class LessonStream {
   private withReveals(steps: LessonLine['steps']): LessonLine['steps'] {
     const added: LessonLine['steps'] = [];
     const reveal = this.revealer(added);
-    const keepsHidden = new Set(['hide', 'unhighlight', 'unlabel', 'stop', 'solid', 'uncut']);
+    const keepsHidden = new Set(['hide', 'unhighlight', 'unlabel', 'stop', 'solid', 'uncut', 'animate']);
     for (const step of steps) {
       if (step.op === 'show') {
         this.shown.add(step.part);
@@ -220,7 +255,9 @@ export class LessonStream {
     const parsed = lineSchema.safeParse({ say: record.say, steps });
     const line = parsed.success ? parsed.data : lineSchema.safeParse({ say: record.say, steps: [] }).data;
     if (!line) return [];
-    line.steps = this.withReveals(line.steps);
+    // Added after checking, so a bad step from the model cannot cost the stage.
+    // A ready-made model is driven only by its stages: a stray step could remove a label or break a linkage.
+    line.steps = this.withReveals([...this.stageSteps(line.say, record.steps), ...(this.assembly ? [] : line.steps)]);
     this.lines.push(line);
     return [{ kind: 'line', line }];
   }

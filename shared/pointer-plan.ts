@@ -19,7 +19,7 @@ const MIN_CHARS_BETWEEN_STOPS = 18;
 const MIN_WORD_LENGTH = 4;
 /** Unnamed things go in the earlier part of the sentence, while there is still time to look. */
 const UNNAMED_SHARE_OF_LINE = 0.7;
-const NOT_ABOUT_A_THING = new Set<LessonStep['op']>(['hide', 'unhighlight', 'unlabel', 'stop', 'solid', 'uncut']);
+const NOT_ABOUT_A_THING = new Set<LessonStep['op']>(['hide', 'unhighlight', 'unlabel', 'stop', 'solid', 'uncut', 'animate']);
 
 export const readableName = (id: string) => id.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[-_]+/g, ' ').toLowerCase();
 

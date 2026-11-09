@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { FORM_INSTRUCTIONS } from '../shared/packs/index';
+import { ASSEMBLY_INSTRUCTIONS } from '../shared/assemblies/index';
 import { createInterface } from 'node:readline';
 import type { OverlayLesson } from '../shared/lesson';
 import { LessonStream, type StreamItem } from '../shared/lesson-stream';
@@ -52,6 +53,12 @@ ${LESSON_EXAMPLE}
 The exact format for a 2D lesson, shown by example:
 ${DIAGRAM_EXAMPLE}
 
+Ready-made 3D models are tested and fully linked, so they are always better than building the same thing yourself. If the question is about one of these, write {"model":{"type":"NAME", ...fields}} right after the first line, and write no parts:
+${ASSEMBLY_INSTRUCTIONS}
+A model moves to a stage by itself when a sentence names it, so give each stage its own sentence and use its name. To choose one yourself, add the step {"op":"phase","part":"model","name":"STAGE"}. A sentence that names no stage goes back to the model simply running. Other steps are ignored for these models, so leave "steps" empty.
+
+When you build a model yourself, include a part for everything the lesson talks about, attach parts that touch with "parent", and use "cut" or "ghost" so that insides are visible. If you cannot show something, do not narrate it.
+
 Each part has id, shape, color and position ([x, y, z]), an optional rotation ([x, y, z] in degrees), and the fields for its shape, with no others:
 - "gear": teeth (a whole number, 6 to 120), module, thickness, and optionally bore
 - "box": size ([width, height, depth])
@@ -84,6 +91,7 @@ Each step has op and part, and these fields only where listed:
 - "pulse": amount (0 to 1), speed. Grows and shrinks, such as a heartbeat
 - "follow": path, speed. Travels along a path, looping
 - "stop": nothing else. Ends all motion
+- "animate": period (seconds), frames ([x, y, z, rotX, rotY, rotZ] poses, at least 2), and optionally loop. Moves through the poses in time, which keeps linked parts in step
 - "ghost": optionally opacity. Fades a part to see through it; "solid" undoes it
 - "cut": optionally axis (default "z"). Slices away the half facing that way, to show the inside; "uncut" undoes it
 - "label": text (60 characters at most), and optionally side ("above" or "below")
@@ -176,6 +184,15 @@ function spawnCodex(cwd: string): ChildProcessWithoutNullStreams {
 const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
 /** Connects the overlay to the signed-in Codex CLI. It has no tools: all it can do is write lessons. */
+const PREFERRED_MODEL = 'gpt-6-astra';
+
+/** The named model if this account offers it, and otherwise Codex's own default. */
+export function chooseModel(models: readonly { id?: string; model?: string; isDefault?: boolean }[], wanted?: string): string | undefined {
+  const name = (entry: { id?: string; model?: string }) => entry.model ?? entry.id;
+  const chosen = models.find(entry => wanted !== undefined && (entry.model === wanted || entry.id === wanted)) ?? models.find(entry => entry.isDefault);
+  return chosen && name(chosen);
+}
+
 export class LessonAssistant {
   private child?: ChildProcessWithoutNullStreams;
   private connected = false;
@@ -325,8 +342,7 @@ export class LessonAssistant {
       const account = await this.request('account/read', { refreshToken: false });
       if (!account.account) throw new Error('Codex is not signed in. Run "codex login" in a terminal, then ask again.');
       const models = await this.request('model/list', {});
-      const preferred = models.data?.find((entry: any) => entry.isDefault);
-      this.model = preferred?.model ?? preferred?.id;
+      this.model = chooseModel(models.data ?? [], process.env.OVERLAY_MODEL ?? PREFERRED_MODEL);
       this.connected = true;
     } catch (error) {
       this.stop();

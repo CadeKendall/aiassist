@@ -21,6 +21,9 @@ const CAMERA_EASE = 3;
 const CAMERA_DIRECTION = new THREE.Vector3(0.28, 0.26, 1).normalize();
 const DEFAULT_GHOST_OPACITY = 0.22;
 const TAU = Math.PI * 2;
+/** How long a part takes to get from wherever it was to the start of a new motion. */
+const ANIMATE_BLEND_SECONDS = 0.3;
+const RAD = Math.PI / 180;
 
 type Axis = 'x' | 'y' | 'z';
 const AXIS_VECTORS: Record<Axis, THREE.Vector3> = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
@@ -77,6 +80,7 @@ interface StagePart {
   swing?: { axis: Axis; angle: number; speed: number };
   pulse?: { amount: number; speed: number };
   follow?: { curve: THREE.CatmullRomCurve3; speed: number; startedAt: number };
+  animate?: { frames: readonly (readonly number[])[]; period: number; loop: boolean; startedAt: number; from: number[] };
   ghost: number;
   ghostTarget: number;
   cut?: { axis: Axis; progress: number; plane: THREE.Plane; target: number };
@@ -320,9 +324,14 @@ export class Stage {
       case 'follow':
         part.follow = { curve: new THREE.CatmullRomCurve3(step.path.map(point => new THREE.Vector3(...point))), speed: step.speed, startedAt: this.elapsed };
         break;
+      case 'animate': {
+        const { position, rotation } = part.group;
+        part.animate = { frames: step.frames, period: step.period, loop: step.loop === true, startedAt: this.elapsed, from: [position.x, position.y, position.z, rotation.x, rotation.y, rotation.z] };
+        break;
+      }
       case 'stop':
         part.spin = {};
-        part.slide = part.swing = part.pulse = part.follow = undefined;
+        part.slide = part.swing = part.pulse = part.follow = part.animate = undefined;
         break;
       case 'ghost':
         part.ghostTarget = step.opacity ?? DEFAULT_GHOST_OPACITY;
@@ -422,6 +431,30 @@ export class Stage {
       part.group.rotation[axis] = part.baseRotation[axis] + part.spun[axis];
     }
     if (part.swing) part.group.rotation[part.swing.axis] += Math.sin(t * part.swing.speed * TAU) * part.swing.angle;
+    if (part.animate) this.applyAnimation(part, part.animate);
+  }
+
+  private applyAnimation(part: StagePart, motion: NonNullable<StagePart['animate']>): void {
+    const running = this.elapsed - motion.startedAt;
+    const progress = motion.loop ? (running / motion.period) % 1 : Math.min(running / motion.period, 1);
+    const last = motion.frames.length - 1;
+    const exact = progress * last;
+    const index = Math.min(Math.floor(exact), last - 1);
+    const mix = exact - index;
+    const pose = motion.frames[index].map((value, slot) => {
+      const amount = value + (motion.frames[index + 1][slot] - value) * mix;
+      return slot < 3 ? amount : amount * RAD;
+    });
+    const blend = Math.min(running / ANIMATE_BLEND_SECONDS, 1);
+    if (blend < 1) {
+      for (let slot = 0; slot < 6; slot++) {
+        // Angles take the short way round, so a crank at 720 degrees does not unwind to 0.
+        const gap = slot < 3 ? pose[slot] - motion.from[slot] : Math.atan2(Math.sin(pose[slot] - motion.from[slot]), Math.cos(pose[slot] - motion.from[slot]));
+        pose[slot] = motion.from[slot] + gap * blend;
+      }
+    }
+    part.group.position.set(pose[0], pose[1], pose[2]);
+    part.group.rotation.set(pose[3], pose[4], pose[5]);
   }
 
   private updatePart(part: StagePart, dt: number, pulse: number): void {
