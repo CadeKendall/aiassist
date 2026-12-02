@@ -2,7 +2,16 @@
 const long = 'A rather long descriptive name here ok';
 const items = (n: number, amount: number) => Array.from({ length: n }, (_, i) => ({ text: `${long.slice(0, 26)} ${i}`, amount: amount * (i + 1) }));
 
+import { CORPORATE_STRESS } from './stress-corporate';
+import { DERIVATIVES_STRESS } from './stress-derivatives';
+import { ECONOMICS_STRESS } from './stress-economics';
+import { INVESTING_STRESS } from './stress-investing';
+
 export const STRESS: Record<string, unknown> = {
+  ...INVESTING_STRESS,
+  ...DERIVATIVES_STRESS,
+  ...CORPORATE_STRESS,
+  ...ECONOMICS_STRESS,
   many_forces: { type: 'free_body', object: long, unit: 'kN', forces: Array.from({ length: 8 }, (_, i) => ({ text: `${long.slice(0, 24)} ${i}`, magnitude: 1234.5 * (i + 1), angle: i * 45 })) },
   balanced_forces: { type: 'free_body', forces: [{ text: 'Left', magnitude: 5, angle: 180 }, { text: 'Right', magnitude: 5, angle: 0 }] },
   loaded_beam: { type: 'beam', support: 'cantilever', length: 12.5, loads: Array.from({ length: 6 }, (_, i) => ({ force: 123.4 * (i + 1), at: i * 2.5 })), distributed: 17.5 },

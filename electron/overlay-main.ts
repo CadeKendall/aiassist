@@ -11,7 +11,11 @@ import { HoldDetector } from './hold-detector';
 import { HookWatchdog } from './hook-watchdog';
 import { loadSettings, saveSettings } from './settings';
 import { WhisperEngine } from './whisper';
-import { LessonAssistant, type AssistantResult } from './lesson-assistant';
+import { LessonAssistant, type Assistant, type AssistantCallbacks, type AssistantResult } from './lesson-assistant';
+import { ClaudeAssistant } from './claude-assistant';
+
+/** Claude Code unless Codex is asked for by name. */
+const PROVIDER = process.env.OVERLAY_PROVIDER === 'codex' ? 'codex' : 'claude';
 
 const ASK_SHORTCUT = 'CommandOrControl+Alt+A';
 const REPLAY_SHORTCUT = 'CommandOrControl+Alt+R';
@@ -113,7 +117,7 @@ let screenLook: Promise<string | undefined> | undefined;
 /** Goes up when a question is stopped or replaced, so a picture still being taken is never sent. */
 let questionAttempt = 0;
 let tray: Tray | undefined;
-let assistant: LessonAssistant | undefined;
+let assistant: Assistant | undefined;
 let rendererReady = false;
 let lastLesson: OverlayLesson = demoLesson;
 let lessonPlaying = false;
@@ -1033,10 +1037,9 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
 
     const workspace = path.join(app.getPath('userData'), 'workspace');
     await mkdir(workspace, { recursive: true });
-    assistant = new LessonAssistant(workspace, {
-      onItem: receiveItem,
-      onFinished: finishQuestion,
-    });
+    const callbacks: AssistantCallbacks = { onItem: receiveItem, onFinished: finishQuestion };
+    assistant = PROVIDER === 'codex' ? new LessonAssistant(workspace, callbacks) : new ClaudeAssistant(workspace, callbacks);
+    log(`provider ${PROVIDER}`);
 
     whisper = new WhisperEngine({ directory: path.join(REAL_DATA, 'whisper') });
     assistant.warmUp();

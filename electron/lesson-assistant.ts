@@ -104,7 +104,7 @@ For a 2D lesson, write one "diagram" line whenever the idea has a structure, and
 - "cycle": nodes in order; edges are optional
 - "timeline": nodes in order, each with an optional "date"
 - {"diagram":{"type":"compare","columns":[{"id","text","items":["short point"]}]}}: 2 to 4 things side by side
-Ready-made forms do the math and layout for you, and are always better than drawing the same thing yourself. Write {"diagram":{"type":"NAME", ...fields}} with these fields. Percents are written 8 for 8%. Use the numbers from the question or screen, or simple round ones if none are given. The picture builds itself up over the first few lines, so you do not need "show" steps for it. In each line, "highlight" only what that sentence is about, and "unhighlight" the previous thing, using the listed ids. "flow" also works on arrows. After a form, write no other figures, since they would land on top of it.
+Ready-made forms do the math and layout for you, and are always better than drawing the same thing yourself. Write {"diagram":{"type":"NAME", ...fields}} with these fields. Percents are written 8 for 8%. Use the numbers from the question or screen, or simple round ones if none are given. You cannot see what a form computes, and a lesson that says one number while the picture shows another is wrong. So before saying any result (a required return, a payoff time, a total), work it out step by step and check it, and think through whether it happens at all: a payment that only covers the interest never pays a debt off. If you are not sure of a result, explain the idea and say the chart shows the exact figure. The picture builds itself up over the first few lines, so you do not need "show" steps for it. In each line, "highlight" only what that sentence is about, and "unhighlight" the previous thing, using the listed ids. "flow" also works on arrows. After a form, write no other figures, since they would land on top of it.
 
 However you draw, write the picture right after the first line and before any other, so it appears while the first line is being spoken. Leave the finished picture on screen through the last line: never hide everything at the end, and remove a label once the lesson has moved past it.
 ${FORM_INSTRUCTIONS}
@@ -172,6 +172,15 @@ export interface AssistantCallbacks {
   onFinished(result: AssistantResult): void;
 }
 
+/** What the overlay needs from an AI connection, whichever CLI is behind it. */
+export interface Assistant {
+  readonly busy: boolean;
+  warmUp(): void;
+  ask(question: string, imageUrl?: string, imageSource?: 'circled' | 'screen'): Promise<void>;
+  cancel(): Promise<void>;
+  stop(): void;
+}
+
 type RpcMessage = { id?: number | string; method?: string; params?: any; result?: any; error?: { message?: string } };
 type Pending = { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 export type ProcessFactory = (cwd: string) => ChildProcessWithoutNullStreams;
@@ -193,7 +202,7 @@ export function chooseModel(models: readonly { id?: string; model?: string; isDe
   return chosen && name(chosen);
 }
 
-export class LessonAssistant {
+export class LessonAssistant implements Assistant {
   private child?: ChildProcessWithoutNullStreams;
   private connected = false;
   private model?: string;

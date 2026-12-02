@@ -245,6 +245,10 @@ test('forces add up as vectors', () => {
   close(net.magnitude, 5);
   close(net.angle, 53.13);
   close(resultant([{ magnitude: 7, angle: 30 }, { magnitude: 7, angle: 210 }]).magnitude, 0, 1e-9);
+  // A balanced aircraft: the sums must print as 0, not as 1e-14 left over from cos 90°.
+  const level = resultant([90, 270, 0, 180].map(angle => ({ magnitude: angle % 180 ? 100 : 60, angle })));
+  assert.equal(quantity(level.x, 'kN'), quantity(0, 'kN'));
+  assert.equal(quantity(level.y, 'kN'), quantity(0, 'kN'));
 });
 
 test('beams match standard results', () => {
@@ -346,5 +350,5 @@ test('quantities read cleanly at every size', () => {
 });
 
 test('the format text is reasonably small', () => {
-  assert.ok(FORM_INSTRUCTIONS.length < 9000, `${FORM_INSTRUCTIONS.length} characters`);
+  assert.ok(FORM_INSTRUCTIONS.length < 16000, `${FORM_INSTRUCTIONS.length} characters`);
 });

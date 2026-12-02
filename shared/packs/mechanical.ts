@@ -27,8 +27,13 @@ export function quantity(value: number, unit = ''): string {
 export type Force = { magnitude: number; angle: number };
 
 export function resultant(forces: readonly Force[]): { x: number; y: number; magnitude: number; angle: number } {
-  const x = forces.reduce((sum, force) => sum + force.magnitude * Math.cos(force.angle * RAD), 0);
-  const y = forces.reduce((sum, force) => sum + force.magnitude * Math.sin(force.angle * RAD), 0);
+  const x0 = forces.reduce((sum, force) => sum + force.magnitude * Math.cos(force.angle * RAD), 0);
+  const y0 = forces.reduce((sum, force) => sum + force.magnitude * Math.sin(force.angle * RAD), 0);
+  // cos 90° is not exactly 0, so balanced forces leave crumbs like 1e-14 that would print as a force.
+  const crumb = 1e-9 * Math.max(0, ...forces.map(force => Math.abs(force.magnitude)));
+  const clean = (value: number) => (Math.abs(value) <= crumb ? 0 : value);
+  const x = clean(x0);
+  const y = clean(y0);
   return { x, y, magnitude: Math.hypot(x, y), angle: Math.atan2(y, x) / RAD };
 }
 
