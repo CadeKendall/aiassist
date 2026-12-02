@@ -4,7 +4,7 @@ import { ASSEMBLY_INSTRUCTIONS } from '../shared/assemblies/index';
 import { createInterface } from 'node:readline';
 import type { OverlayLesson } from '../shared/lesson';
 import { LessonStream, type StreamItem } from '../shared/lesson-stream';
-import { locateCodex } from './assistant-backend';
+import { locateCodex } from './codex-path';
 
 const REQUEST_TIMEOUT_MS = 60_000;
 const TURN_TIMEOUT_MS = 180_000;

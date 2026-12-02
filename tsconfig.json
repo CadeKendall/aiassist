@@ -1,5 +1,5 @@
 {
- "compilerOptions": { "target":"ES2022", "lib":["ES2022","DOM","DOM.Iterable"], "module":"ESNext", "moduleResolution":"Bundler", "jsx":"react-jsx", "strict":true, "esModuleInterop":true, "skipLibCheck":true, "resolveJsonModule":true, "noEmit":true, "types":["node","vite/client"] },
- "include":["src","shared","electron","overlay","tests","scripts/*.ts","vite.config.ts","vite.overlay.config.ts","playwright.config.ts"],
- "exclude":["protocol-reference","node_modules","dist","dist-electron"]
+ "compilerOptions": { "target":"ES2022", "lib":["ES2022","DOM","DOM.Iterable"], "module":"ESNext", "moduleResolution":"Bundler", "strict":true, "esModuleInterop":true, "skipLibCheck":true, "resolveJsonModule":true, "noEmit":true, "types":["node","vite/client"] },
+ "include":["shared","electron","overlay","tests","scripts/*.ts","vite.overlay.config.ts"],
+ "exclude":["protocol-reference","node_modules","dist","dist-electron","dist-overlay"]
 }

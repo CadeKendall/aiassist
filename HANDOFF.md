@@ -3,12 +3,12 @@
 ## What this is
 A local Windows explainer with no app window. Ask by voice, typing or circling part of the screen, and a narrated lesson appears over the desktop as captions plus a live 3D model or 2D diagram, then disappears. It studies how HeyClicky behaves but is original code. AI comes through the user's existing Claude Code login (Codex CLI is still available with `OVERLAY_PROVIDER=codex`, but the user does not plan to use it).
 
-The older windowed "workbench" Codex built (`src/`, `electron/main.ts`, `npm start`) is not the product. It is still in the repo but is not being developed.
+The older windowed "workbench" Codex built was deleted on 2026-12-02. It is only in the first ("Baseline") commit.
 
 ## Where things stand
-Branch `overlay-prototype`, not pushed. Working: all three ways to ask, screen awareness, streamed 3D and 2D lessons, mute, tray menu, Start Menu entry and start with Windows. The user runs it during lectures.
+Local branch `overlay-prototype` tracks GitHub `main`; push after every commit. Working: all three ways to ask, screen awareness, streamed 3D and 2D lessons, mute, tray menu, Start Menu entry and start with Windows. The user runs it during lectures.
 
-Timing on this machine (Iris Xe), first question after launch: Whisper about 3 s, then the first spoken line 4 to 9 s later.
+Timing on this machine (Iris Xe), first question after launch: Whisper about 3 s, then the first spoken line 1 to 4 s later with Claude Sonnet (Codex took 8 to 11 s).
 
 ## How it fits together
 - `electron/overlay-main.ts`: main process, windows, hotkeys, capture, tray.
