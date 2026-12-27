@@ -9,6 +9,7 @@ import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/regi
 import { cleanTranscript } from '../shared/wav';
 import { HoldDetector } from './hold-detector';
 import { HookWatchdog } from './hook-watchdog';
+import { LessonHistory } from './history';
 import { loadSettings, saveSettings } from './settings';
 import { WhisperEngine } from './whisper';
 import { LessonAssistant, type Assistant, type AssistantCallbacks, type AssistantResult } from './lesson-assistant';
@@ -29,6 +30,8 @@ const ASK_WIDTH = 640;
 const ASK_HEIGHT = 64;
 const ASK_BOTTOM_GAP = 110;
 
+/** How many saved lessons the tray menu lists. */
+const MENU_LESSONS = 15;
 const MUTE_NOTICE_MS = 2000;
 const WELCOME_MS = 5000;
 const STATUS_MS = 7000;
@@ -52,9 +55,12 @@ const MIN_RECORDING_MS = 400;
 /** Sixteen-bit mono at Whisper's rate, for the longest recording, with some slack. */
 const MAX_WAV_BYTES = 44 + 16000 * 2 * 65;
 
+/** Choices about the AI, which are for normal use. */
+const PREFERENCES = new Set(['OVERLAY_PROVIDER', 'OVERLAY_MODEL', 'OVERLAY_EFFORT']);
+
 // Testing switches. Normal use sets none of these.
 /** Any switch makes this a separate copy, so a test cannot disturb the one you are using. */
-const SEPARATE_COPY = Object.keys(process.env).some(name => name.startsWith('OVERLAY_'));
+const SEPARATE_COPY = Object.keys(process.env).some(name => name.startsWith('OVERLAY_') && !PREFERENCES.has(name));
 /** Reinstalls the keyboard hook shortly after starting, to prove that works. */
 const RESTART_HOOK_ON_START = process.env.OVERLAY_RESTART_HOOK === '1';
 /** "drag" or "close": acts on the note by itself shortly after it appears. */
@@ -117,6 +123,7 @@ let screenLook: Promise<string | undefined> | undefined;
 /** Goes up when a question is stopped or replaced, so a picture still being taken is never sent. */
 let questionAttempt = 0;
 let tray: Tray | undefined;
+let history: LessonHistory | undefined;
 let assistant: Assistant | undefined;
 let rendererReady = false;
 let lastLesson: OverlayLesson = demoLesson;
@@ -803,6 +810,34 @@ function closeAsk(): void {
   askWindow.hide();
 }
 
+function rememberLesson(lesson: OverlayLesson): void {
+  lastLesson = lesson;
+  try {
+    history?.add(lesson);
+  } catch (error) {
+    // The lesson still plays, and can be replayed until the app closes.
+    console.error('Could not save the lesson:', error);
+  }
+  tray?.setContextMenu(trayMenu());
+}
+
+function forgetLessons(): void {
+  history?.clear();
+  lastLesson = demoLesson;
+  settingChanged('Saved lessons deleted.');
+}
+
+function lessonMenu(): Electron.MenuItemConstructorOptions[] {
+  const saved = history?.lessons.slice(0, MENU_LESSONS) ?? [];
+  if (!saved.length) return [{ label: 'Nothing saved yet', enabled: false }];
+  return [
+    // A single & would underline the next letter instead of showing.
+    ...saved.map(({ lesson }) => ({ label: lesson.title.replaceAll('&', '&&'), click: () => play(lesson) })),
+    { type: 'separator' },
+    { label: 'Delete all saved lessons', click: forgetLessons },
+  ];
+}
+
 function finishQuestion(result: AssistantResult): void {
   clearTimeout(slowTimer);
   clearAnsweredHighlight();
@@ -811,7 +846,7 @@ function finishQuestion(result: AssistantResult): void {
   // Whoever cancelled has already dealt with the screen, and may have started something new on it.
   if (result.outcome === 'cancelled') return;
   if (result.outcome === 'lesson') {
-    if (result.lesson) lastLesson = result.lesson;
+    if (result.lesson) rememberLesson(result.lesson);
     // The lesson plays out whatever has arrived, then ends itself.
     if (streamOpen) overlay?.webContents.send('overlay:stream-end');
     streamOpen = false;
@@ -897,6 +932,7 @@ function trayMenu(): Menu {
   return Menu.buildFromTemplate([
     { label: 'Ask (Ctrl+Alt+A)', click: () => openAsk() },
     { label: 'Replay last lesson (Ctrl+Alt+R)', click: () => play(lastLesson) },
+    { label: 'Saved lessons', submenu: lessonMenu() },
     { label: 'Stop (Ctrl+Alt+X)', click: stopEverything },
     { label: 'Mute speech (Ctrl+Alt+M)', type: 'checkbox', checked: muted, click: toggleMute },
     { label: 'Include my screen with questions (Ctrl+Alt+S)', type: 'checkbox', checked: seeScreen, click: toggleSeeScreen },
@@ -1034,6 +1070,8 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
     const settings = loadSettings(settingsFile);
     muted = FORCE_MUTED || settings.muted;
     seeScreen = settings.seeScreen;
+    history = new LessonHistory(path.join(app.getPath('userData'), 'lessons'));
+    lastLesson = history.lessons[0]?.lesson ?? demoLesson;
 
     const workspace = path.join(app.getPath('userData'), 'workspace');
     await mkdir(workspace, { recursive: true });

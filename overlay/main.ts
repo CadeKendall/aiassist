@@ -216,6 +216,9 @@ async function perform(thisPlay: number): Promise<void> {
 function start(thisPlay: number): void {
   perform(thisPlay).catch(error => {
     bridge.report({ type: 'error', message: String(error) });
+    // A newer lesson may already be playing, and it owns the screen now.
+    if (thisPlay !== currentPlay) return;
+    stop();
     bridge.finished();
   });
 }

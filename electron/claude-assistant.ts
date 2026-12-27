@@ -7,7 +7,8 @@ import { createInterface } from 'node:readline';
 import { LessonStream, type StreamItem } from '../shared/lesson-stream';
 import { INSTRUCTIONS, SCREEN_NOTE, type Assistant, type AssistantCallbacks, type AssistantResult } from './lesson-assistant';
 
-const TURN_TIMEOUT_MS = 180_000;
+/** After this long the old conversation is over, and its screenshots only slow the next answer. */
+const LIMITS = { turnTimeoutMs: 180_000, idleResetMs: 30 * 60_000, maxQuestions: 40 };
 const SIGN_IN_CHECK_MS = 20_000;
 const MAX_LINE_LENGTH = 8 * 1024 * 1024;
 const MAX_QUESTION_LENGTH = 2000;
@@ -80,10 +81,13 @@ const asError = (error: unknown) => (error instanceof Error ? error : new Error(
 export class ClaudeAssistant implements Assistant {
   private child?: ChildProcessWithoutNullStreams;
   private active = false;
-  private cancelRequested = false;
   /** Questions sent this session, and results received. Claude answers them in order. */
   private sent = 0;
   private answered = 0;
+  /** Goes up with every question and every stop, so an ask() that was replaced while Claude started gives way. */
+  private attempt = 0;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private readonly limits: typeof LIMITS;
   /** Which question the current ask() is, so a stopped answer's leftovers are ignored. */
   private turn = 0;
   private stream = new LessonStream();
@@ -97,7 +101,10 @@ export class ClaudeAssistant implements Assistant {
     private readonly createProcess: ClaudeProcessFactory = spawnClaude,
     private readonly signedIn: SignInCheck = checkSignedIn,
     private readonly model = process.env.OVERLAY_MODEL ?? CLAUDE_MODEL,
-  ) {}
+    limits: Partial<typeof LIMITS> = {},
+  ) {
+    this.limits = { ...LIMITS, ...limits };
+  }
 
   get busy(): boolean {
     return this.active;
@@ -121,19 +128,21 @@ export class ClaudeAssistant implements Assistant {
     const text = question.trim();
     if (!text || text.length > MAX_QUESTION_LENGTH) throw new Error(`A question must be 1 to ${MAX_QUESTION_LENGTH} characters.`);
 
+    const attempt = ++this.attempt;
     this.active = true;
-    this.cancelRequested = false;
+    clearTimeout(this.idleTimer);
     this.stream = new LessonStream();
     try {
       const image = imageUrl === undefined ? undefined : DATA_URL.exec(imageUrl);
       if (imageUrl !== undefined && !image) throw new Error('The picture could not be sent.');
       await this.prepare();
-      if (this.cancelRequested) return this.finish({ outcome: 'cancelled' });
+      if (attempt !== this.attempt) return;
 
       this.turnTimer = setTimeout(() => {
-        this.interrupt();
+        // Its reply may never come, and later replies are matched up by counting, so start over.
+        this.stop();
         this.finish({ outcome: 'error', message: 'Claude took too long to answer.' });
-      }, TURN_TIMEOUT_MS);
+      }, this.limits.turnTimeoutMs);
       this.turnTimer.unref?.();
 
       const content: unknown[] = [{ type: 'text', text: image && imageSource === 'screen' ? `${text}\n\n${SCREEN_NOTE}` : text }];
@@ -141,21 +150,22 @@ export class ClaudeAssistant implements Assistant {
       this.turn = ++this.sent;
       this.send({ type: 'user', message: { role: 'user', content } });
     } catch (error) {
+      if (attempt !== this.attempt) return;
       this.finish({ outcome: 'error', message: asError(error).message });
     }
   }
 
   async cancel(): Promise<void> {
     if (!this.active) return;
-    this.cancelRequested = true;
-    // Before the question is sent, ask() notices on its own.
-    if (this.turn === 0) return;
-    this.interrupt();
+    this.attempt += 1;
+    // Before the question is sent there is nothing to interrupt, and ask() notices on its own.
+    if (this.turn !== 0) this.interrupt();
     this.finish({ outcome: 'cancelled' });
   }
 
   /** Ends the session. The next question starts a new one, with no memory of this one. */
   stop(): void {
+    clearTimeout(this.idleTimer);
     const child = this.child;
     this.child = undefined;
     this.sent = 0;
@@ -212,7 +222,7 @@ export class ClaudeAssistant implements Assistant {
   private receive(message: Message): void {
     if (message.type === 'stream_event') {
       const delta = message.event?.delta;
-      if (this.active && this.answered + 1 === this.turn && !this.cancelRequested && delta?.type === 'text_delta' && typeof delta.text === 'string') {
+      if (this.active && this.answered + 1 === this.turn && delta?.type === 'text_delta' && typeof delta.text === 'string') {
         this.deliver(this.stream.push(delta.text));
       }
       return;
@@ -229,7 +239,6 @@ export class ClaudeAssistant implements Assistant {
   private completeTurn(message: Message): void {
     this.answered += 1;
     if (!this.active || this.answered !== this.turn) return;
-    if (this.cancelRequested) return this.finish({ outcome: 'cancelled' });
     if (message.is_error || message.subtype !== 'success') {
       const detail = typeof message.result === 'string' && message.result ? message.result : Array.isArray(message.errors) ? message.errors.join(' ') : '';
       return this.finish({ outcome: 'error', message: detail ? `Claude could not answer: ${detail.slice(0, 200)}` : 'Claude could not answer.' });
@@ -248,6 +257,17 @@ export class ClaudeAssistant implements Assistant {
     clearTimeout(this.turnTimer);
     const spoke = result.outcome === 'lesson' || (result.outcome === 'error' && this.stream.lineCount > 0);
     this.callbacks.onFinished(spoke ? { outcome: 'lesson', lesson: this.stream.lesson() } : result);
+    if (this.active || !this.child) return;
+    if (this.sent >= this.limits.maxQuestions) return this.startFresh();
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.startFresh(), this.limits.idleResetMs);
+    this.idleTimer.unref?.();
+  }
+
+  /** Forgets the conversation, and has a new session waiting so the next question is no slower. */
+  private startFresh(): void {
+    this.stop();
+    this.warmUp();
   }
 
   private deliver(items: StreamItem[]): void {

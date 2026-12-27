@@ -4,6 +4,9 @@ import { createWriteStream, existsSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { cpus, tmpdir } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream } from 'node:stream/web';
 
 const TRANSCRIBE_TIMEOUT_MS = 90_000;
 
@@ -100,7 +103,8 @@ export class WhisperEngine {
     await mkdir(this.directory, { recursive: true });
     const modelPath = path.join(this.directory, 'ggml-base.en.bin');
     const programDirectory = path.join(this.directory, 'program');
-    const missingProgram = !existsSync(programDirectory);
+    // Checked for the program itself, since antivirus software can remove it and leave the folder.
+    const missingProgram = !existsSync(programDirectory) || !(await findFile(programDirectory, 'whisper-cli.exe'));
     const missingModel = !existsSync(modelPath);
 
     if (missingModel) await this.download(this.files.model, modelPath, onProgress);
@@ -111,6 +115,7 @@ export class WhisperEngine {
       await rm(unpacking, { recursive: true, force: true });
       await mkdir(unpacking);
       await this.extract(zip, unpacking);
+      await rm(programDirectory, { recursive: true, force: true });
       await rename(unpacking, programDirectory);
       await rm(zip, { force: true });
     }
@@ -128,28 +133,22 @@ export class WhisperEngine {
       if (!response.ok || !response.body) throw new Error(`Download failed with status ${response.status}.`);
       const total = Number(response.headers.get('content-length')) || 0;
       const hash = createHash('sha256');
-      const output = createWriteStream(partial);
       let received = 0;
       let lastPercent = -1;
-      const reader = response.body.getReader();
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          hash.update(value);
-          received += value.length;
-          if (!output.write(value)) await new Promise(resolve => output.once('drain', resolve));
-          const percent = total ? Math.floor((received / total) * 100) : 0;
-          if (percent !== lastPercent) onProgress?.(percent);
-          lastPercent = percent;
-        }
-      } finally {
-        await new Promise(resolve => output.end(resolve));
-      }
+      const body = Readable.fromWeb(response.body as ReadableStream);
+      body.on('data', (chunk: Buffer) => {
+        hash.update(chunk);
+        received += chunk.length;
+        const percent = total ? Math.floor((received / total) * 100) : 0;
+        if (percent !== lastPercent) onProgress?.(percent);
+        lastPercent = percent;
+      });
+      // Rejects on a network or disk error from either end.
+      await pipeline(body, createWriteStream(partial));
       if (hash.digest('hex') !== file.sha256) throw new Error('The speech download failed its integrity check.');
       await rename(partial, destination);
     } finally {
-      await rm(partial, { force: true });
+      await rm(partial, { recursive: true, force: true });
     }
   }
 

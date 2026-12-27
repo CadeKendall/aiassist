@@ -588,6 +588,7 @@ export class Stage {
       for (const piece of part.pieces) {
         piece.mesh.geometry.dispose();
         piece.mesh.material.dispose();
+        if (piece.mesh instanceof THREE.InstancedMesh) piece.mesh.dispose();
       }
       part.label?.remove();
     }

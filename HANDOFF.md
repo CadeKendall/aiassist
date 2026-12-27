@@ -12,11 +12,12 @@ Timing on this machine (Iris Xe), first question after launch: Whisper about 3 s
 
 ## How it fits together
 - `electron/overlay-main.ts`: main process, windows, hotkeys, capture, tray.
-- `electron/claude-assistant.ts`: the default connection. One long-lived `claude --print` process speaking stream-json, so follow-ups remember the session until the app quits. Started with `--tools ""`, `--strict-mcp-config`, `--setting-sources ""`, `--safe-mode`, `--permission-mode dontAsk` and `--no-session-persistence`; the instructions go in through `--system-prompt-file`. Stopping sends an `interrupt` control request, and replies are numbered so a stopped answer's late result is ignored. Model is `sonnet` (first line in 1 to 4 s); `OVERLAY_MODEL` overrides it.
+- `electron/claude-assistant.ts`: the default connection. One long-lived `claude --print` process speaking stream-json, so follow-ups remember the session until it has been idle for 30 minutes or has had 40 questions, when a fresh one replaces it. An answer that times out also ends the session, because replies are matched to questions by counting. Started with `--tools ""`, `--strict-mcp-config`, `--setting-sources ""`, `--safe-mode`, `--permission-mode dontAsk` and `--no-session-persistence`; the instructions go in through `--system-prompt-file`. Stopping sends an `interrupt` control request, and replies are numbered so a stopped answer's late result is ignored. Model is `sonnet` (first line in 1 to 4 s); `OVERLAY_MODEL` overrides it.
 - `electron/lesson-assistant.ts`: the `Assistant` interface, the instructions every model gets, and the older Codex app-server connection.
 - `shared/lesson.ts`, `shared/lesson-stream.ts`: the lesson format, checked one piece at a time as it is written. Lessons are data; nothing in them is executed.
 - `overlay/geometry.ts`: turns parts into surfaces, including the library of ready-made components. `shared/blob.ts` builds organic shapes. `shared/layout.ts` positions diagrams. `shared/model-repair.ts` fixes common mistakes as each piece arrives.
 - `overlay/stage.ts` (Three.js), `overlay/board.ts` and `shared/diagram.ts` (2D SVG), `overlay/narrator.ts` (speech), `overlay/main.ts` (plays the lesson).
+- `electron/history.ts`: the last 50 finished lessons, saved as JSON and checked again when loaded.
 - `electron/whisper.ts`: local speech recognition, downloaded on first use into `%APPDATA%\aiassist-overlay\whisper`.
 
 ## Rules that must survive
@@ -49,7 +50,7 @@ To add a model, add one `form(...)` returning an `Assembly` and register it in `
 `npm run build:overlay`, then `npm test`. `scripts/check-overlay.ps1 -OutDir <existing folder>` checks click-through, focus and capture exclusion.
 
 The user is often using this computer, sometimes in a lecture. So tests should not take over the keyboard or mouse, and should run muted:
-- Setting any `OVERLAY_` variable makes a separate copy with its own data and no single-instance lock, so a test cannot disturb a running overlay. Stop only the process you started.
+- Setting any `OVERLAY_` variable except `OVERLAY_PROVIDER`, `OVERLAY_MODEL` and `OVERLAY_EFFORT` makes a separate copy with its own data and no single-instance lock, so a test cannot disturb a running overlay. Stop only the process you started.
 - `OVERLAY_MUTED=1` silences speech. `OVERLAY_LOG=1` logs to stdout. `OVERLAY_EXIT_AFTER_MS` ends the run.
 - `OVERLAY_VOICE_FILE` runs a WAV through Whisper as if spoken. `OVERLAY_QUESTION` asks a typed question at startup.
 - `OVERLAY_SCREEN_FILE` replaces the screen with a made-up image. **Use it for every live run**, or a test sends the real desktop to the AI.

@@ -146,7 +146,7 @@ export class LessonStream {
   private stageSteps(say: string, written: unknown): LessonLine['steps'] {
     if (!this.assembly) return [];
     const asked = Array.isArray(written) ? (written.find(step => (step as { op?: unknown } | null)?.op === 'phase') as { name?: unknown } | undefined)?.name : undefined;
-    const known = typeof asked === 'string' && asked in this.assembly.stages ? asked : undefined;
+    const known = typeof asked === 'string' && Object.hasOwn(this.assembly.stages, asked) ? asked : undefined;
     const fromWords = this.lines.length > 0 ? stageFromWords(this.assembly, say, this.stage) : undefined;
     return this.enterStage(known ?? fromWords ?? this.assembly.idle, say);
   }

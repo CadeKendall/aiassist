@@ -6,6 +6,7 @@
   "description": "An on-screen explainer: ask by voice, typing or circling, and a narrated 3D or 2D lesson plays over the desktop",
   "main": "dist-electron/overlay-main.cjs",
   "scripts": {
+    "postinstall": "install-electron",
     "build": "tsc --noEmit && node scripts/build-overlay.mjs",
     "build:overlay": "tsc --noEmit && node scripts/build-overlay.mjs",
     "start": "electron dist-electron/overlay-main.cjs",
@@ -14,7 +15,7 @@
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
-    "katex": "0.16.22",
+    "katex": "0.19.3",
     "three": "0.187.0",
     "uiohook-napi": "1.5.5",
     "zod": "4.6.7"
@@ -26,6 +27,6 @@
     "esbuild": "0.28.2",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
-    "vite": "8.3.5"
+    "vite": "8.4.6"
   }
 }
