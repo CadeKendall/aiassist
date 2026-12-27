@@ -273,3 +273,10 @@ test('a second question reuses the same process, so Claude remembers the first',
   assert.equal(h.spawned.length, 1);
   assert.deepEqual(c.received.filter(m => m.type === 'user').map(m => m.message.content[0].text), ['First', 'Second']);
 });
+
+test('what a question is about goes after it, before any screen note', async () => {
+  const h = harness();
+  await h.assistant.ask('What does it do?', 'data:image/jpeg;base64,AAAA', 'screen', '(I clicked "Fan")');
+  await tick();
+  assert.equal(h.current().received[0].message.content[0].text, `What does it do?\n\n(I clicked "Fan")\n\n${SCREEN_NOTE}`);
+});

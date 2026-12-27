@@ -24,6 +24,15 @@ const TAU = Math.PI * 2;
 /** How long a part takes to get from wherever it was to the start of a new motion. */
 const ANIMATE_BLEND_SECONDS = 0.3;
 const RAD = Math.PI / 180;
+/** Extra glow on the part under the mouse, and on the one you clicked. */
+const HOVER_GLOW = 0.22;
+const SELECTED_GLOW = 0.6;
+/** How quickly that glow comes and goes. Higher is faster. */
+const GLOW_EASE = 14;
+/** Fainter than this and a part is a shell to click through, not the thing you meant. */
+const SOLID_ENOUGH = 0.5;
+/** How close, in pixels, a click must be to a part that is too small to hit. */
+const PICK_REACH_PX = 24;
 
 type Axis = 'x' | 'y' | 'z';
 const AXIS_VECTORS: Record<Axis, THREE.Vector3> = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
@@ -74,6 +83,8 @@ interface StagePart {
   target: number;
   fade: number;
   highlighted: boolean;
+  /** Glow from the mouse, easing toward what it should be. */
+  attention: number;
   spin: Partial<Record<Axis, number>>;
   spun: Record<Axis, number>;
   slide?: { axis: Axis; distance: number; speed: number };
@@ -135,6 +146,9 @@ export class Stage {
   private distance = 0;
   private viewRadius = 1;
   private labelCount = 0;
+  private readonly raycaster = new THREE.Raycaster();
+  private hoveredId?: string;
+  private selectedId?: string;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -215,6 +229,7 @@ export class Stage {
       target: 0,
       fade: 0,
       highlighted: false,
+      attention: 0,
       spin: {},
       spun: { x: 0, y: 0, z: 0 },
       ghost: 1,
@@ -468,9 +483,11 @@ export class Stage {
     part.content.visible = part.fade > 0;
     if (!part.content.visible) return;
 
+    const marked = this.parts.get(this.selectedId ?? '') === part ? SELECTED_GLOW : this.parts.get(this.hoveredId ?? '') === part ? HOVER_GLOW : 0;
+    part.attention += (marked - part.attention) * (1 - Math.exp(-GLOW_EASE * dt));
     for (const piece of part.pieces) {
       piece.mesh.material.opacity = eased * piece.finish.opacity * part.ghost;
-      piece.mesh.material.emissiveIntensity = piece.finish.glow + (part.highlighted ? pulse : 0);
+      piece.mesh.material.emissiveIntensity = piece.finish.glow + (part.highlighted ? pulse : 0) + part.attention;
     }
     if (part.cut) this.updateCut(part, dt);
     if (part.stream) this.updateStream(part.stream);
@@ -569,6 +586,62 @@ export class Stage {
     this.frameBounds();
   }
 
+  /**
+   * The part at a spot on the canvas. Solid parts come first, so a click goes through a glass
+   * casing to what is inside it, then anything small and close by, then the casing itself.
+   */
+  pick(x: number, y: number): string | undefined {
+    const canvas = this.renderer.domElement;
+    if (!this.parts.size) return undefined;
+    this.raycaster.setFromCamera(new THREE.Vector2((x / canvas.clientWidth) * 2 - 1, 1 - (y / canvas.clientHeight) * 2), this.camera);
+    let shell: { id: string; distance: number } | undefined;
+    let solid: { id: string; distance: number } | undefined;
+    for (const [id, part] of this.parts) {
+      if (part.target === 0) continue;
+      for (const { mesh, finish } of part.pieces) {
+        // The particles move, so where they were is no use.
+        if (mesh instanceof THREE.InstancedMesh) mesh.boundingSphere = null;
+        // The half that was cut away is still there, only not drawn.
+        const hit = this.raycaster.intersectObject(mesh, false).find(({ point }) => !part.cut || part.cut.plane.distanceToPoint(point) >= 0);
+        if (!hit) continue;
+        if (finish.opacity * part.ghost < SOLID_ENOUGH) {
+          if (!shell || hit.distance < shell.distance) shell = { id, distance: hit.distance };
+        } else if (!solid || hit.distance < solid.distance) solid = { id, distance: hit.distance };
+      }
+    }
+    return solid?.id ?? this.nearest(x, y, shell?.id) ?? shell?.id;
+  }
+
+  private nearest(x: number, y: number, except?: string): string | undefined {
+    let best: string | undefined;
+    let reach = PICK_REACH_PX;
+    for (const id of this.parts.keys()) {
+      const point = id === except ? undefined : this.pointOf(id);
+      const away = point ? Math.hypot(point.x - x, point.y - y) : Infinity;
+      if (away < reach) [best, reach] = [id, away];
+    }
+    return best;
+  }
+
+  /** The part a label belongs to. */
+  labelled(element: Element): string | undefined {
+    return [...this.parts].find(([, part]) => part.label === element)?.[0];
+  }
+
+  /** What a part is called on screen. */
+  labelOf(id: string): string | undefined {
+    const part = this.parts.get(id);
+    return part?.labelRank ? (part.label?.textContent ?? undefined) : undefined;
+  }
+
+  mark(state: 'hovered' | 'selected', id: string | undefined): void {
+    if (state === 'hovered') this.hoveredId = id;
+    else {
+      this.selectedId = id;
+      for (const [key, part] of this.parts) part.label?.classList.toggle('selected', key === id);
+    }
+  }
+
   /** Where a showing part currently is on the canvas, for the pointer. */
   pointOf(id: string): { x: number; y: number } | undefined {
     const part = this.parts.get(id);
@@ -593,6 +666,7 @@ export class Stage {
       part.label?.remove();
     }
     this.parts.clear();
+    this.hoveredId = this.selectedId = undefined;
     this.root.clear();
   }
 }

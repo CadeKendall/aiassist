@@ -19,6 +19,10 @@ declare global {
 const HOLD_AFTER_LESSON_MS = 2500;
 const FADE_OUT_MS = 700;
 const GAP_BETWEEN_LINES_MS = 220;
+/** A finished lesson stays while the mouse is on it, but not forever if the mouse was left there. */
+const HOVER_HOLD_MS = 60_000;
+const HOLD_CHECK_MS = 100;
+const HOVER_CHECK_MS = 60;
 
 const bridge = window.overlay;
 const caption = document.getElementById('caption')!;
@@ -103,6 +107,47 @@ noteBar.addEventListener('pointerdown', downEvent => {
   noteBar.addEventListener('pointercancel', end);
 });
 
+// Clicking part of a lesson selects it and opens the question box about it.
+const noteBody = document.getElementById('note-body')!;
+let selected: string | undefined;
+let noteHovered = false;
+let lastHoverCheck = 0;
+/** What the lesson has said so far, sent along with a question about one of its parts. */
+let said: string[] = [];
+
+function partAt(event: MouseEvent): string | undefined {
+  const label = event.target instanceof Element ? event.target.closest('.label') : null;
+  if (label) return stage.labelled(label);
+  const box = noteBody.getBoundingClientRect();
+  return board.pick(event.clientX, event.clientY) ?? stage.pick(event.clientX - box.left, event.clientY - box.top);
+}
+
+function mark(state: 'hovered' | 'selected', id: string | undefined): void {
+  if (state === 'selected') selected = id;
+  else noteBody.classList.toggle('pickable', id !== undefined);
+  stage.mark(state, id);
+  board.mark(state, id);
+}
+
+noteBody.addEventListener('click', event => {
+  const id = partAt(event);
+  if (!id) return;
+  mark('selected', id);
+  bridge.pickPart({ name: stage.labelOf(id) ?? pointerTargets.get(id)?.name ?? readableName(id), title: noteTitle.textContent ?? '', said });
+});
+
+noteBody.addEventListener('pointermove', event => {
+  if (event.timeStamp - lastHoverCheck < HOVER_CHECK_MS) return;
+  lastHoverCheck = event.timeStamp;
+  mark('hovered', partAt(event));
+});
+
+bridge.onDeselect(() => mark('selected', undefined));
+bridge.onNoteHover(over => {
+  noteHovered = over;
+  if (!over) mark('hovered', undefined);
+});
+
 let frames = 0;
 let worstFrameMs = 0;
 let lastFrame = 0;
@@ -153,6 +198,8 @@ function begin(): number {
   noMoreLines = false;
   narrator.stop();
   pointer.hide();
+  mark('selected', undefined);
+  said = [];
   pointerTargets.clear();
   stage.begin();
   board.begin();
@@ -164,6 +211,9 @@ function begin(): number {
 async function perform(thisPlay: number): Promise<void> {
   const stale = () => thisPlay !== currentPlay;
   let index = 0;
+  const holdWhile = async (held: () => boolean) => {
+    while (held() && !stale()) await wait(HOLD_CHECK_MS);
+  };
   for (;;) {
     const line = queue.shift();
     if (!line) {
@@ -180,6 +230,7 @@ async function perform(thisPlay: number): Promise<void> {
       status.classList.remove('visible');
       showNote();
       caption.textContent = line.say;
+      said.push(line.say);
       caption.classList.add('visible');
       for (const step of line.steps) {
         stage.apply(step);
@@ -195,10 +246,14 @@ async function perform(thisPlay: number): Promise<void> {
     if (stale()) return;
     bridge.report({ type: 'line', index: index++, mode, voice: narrator.voiceName() });
     await wait(GAP_BETWEEN_LINES_MS);
+    // The lesson waits while you ask about a part of it.
+    await holdWhile(() => selected !== undefined);
     if (stale()) return;
   }
 
   if (index > 0) await wait(HOLD_AFTER_LESSON_MS);
+  const endedAt = performance.now();
+  await holdWhile(() => selected !== undefined || (noteHovered && performance.now() - endedAt < HOVER_HOLD_MS));
   if (stale()) return;
   caption.classList.remove('visible');
   hideNote();
@@ -241,6 +296,8 @@ function stop(): void {
   currentPlay += 1;
   nudge();
   narrator.stop();
+  mark('selected', undefined);
+  mark('hovered', undefined);
   cancelAnimationFrame(frameRequest);
   caption.classList.remove('visible');
   hideNote();

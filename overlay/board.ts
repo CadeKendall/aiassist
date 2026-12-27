@@ -1,6 +1,6 @@
 import katex from 'katex';
 import { clearBow } from '../shared/diagram';
-import { BOARD_HEIGHT, BOARD_WIDTH, type LessonFigure, type LessonStep } from '../shared/lesson';
+import { BACKDROP_ID, BOARD_HEIGHT, BOARD_WIDTH, type LessonFigure, type LessonStep } from '../shared/lesson';
 import { layoutLabels, type LabelBox } from '../shared/label-layout';
 import { arrowFlowPath, arrowHead, chartFrame, dataToBoard, formatTick, linkPath, linkTextCenter, niceTicks, pathPieces, pathThrough, piecesPath, readableColor, wrapText, type Axes, type Node, type PathPiece, type Point } from '../shared/diagram';
 
@@ -13,6 +13,8 @@ const CHAR_WIDTH = 0.54;
 const LINE_HEIGHT = 1.2;
 const LABEL_PADDING = 1.2;
 const LABEL_SPACING = 0.8;
+/** How far, in pixels, a click may miss a thin line and still count. */
+const PICK_REACH = [[0, 0], [7, 0], [-7, 0], [0, 7], [0, -7]] as const;
 const RETURN_ARROW_BOW = 7;
 
 interface Drawn {
@@ -76,6 +78,7 @@ export class Board {
   addFigure(figure: LessonFigure): void {
     const group = svg('g', {}, `figure ${figure.kind}`);
     if ('color' in figure && figure.color) group.style.color = readableColor(figure.color);
+    group.dataset.id = figure.id;
     this.build(figure, group);
     this.drawing.appendChild(group);
     this.figures.set(figure.id, { figure, group });
@@ -127,6 +130,39 @@ export class Board {
     const area = this.root.getBoundingClientRect();
     if (box.width === 0 && box.height === 0) return undefined;
     return { x: box.left - area.left + box.width * POINTER_ACROSS, y: box.top - area.top + box.height * POINTER_DOWN };
+  }
+
+  /** The nameable thing at a spot in the window: a figure, or the group it belongs to. Scenery does not count. */
+  pick(x: number, y: number): string | undefined {
+    for (const [dx, dy] of PICK_REACH) {
+      const figure = document.elementFromPoint(x + dx, y + dy)?.closest<SVGGElement>('#board [data-id]');
+      const id = figure?.dataset.id && this.wholeOf(figure.dataset.id);
+      if (id) return id;
+    }
+    return undefined;
+  }
+
+  /** Ready-made pictures are drawn in many small pieces, and only their groups have real names. */
+  private wholeOf(id: string): string | undefined {
+    const groups = [...this.figures.values()].flatMap(({ figure }) => (figure.kind === 'group' && figure.members.includes(id) ? [figure.id] : []));
+    if (!groups.length) return id === BACKDROP_ID ? undefined : id;
+    for (const group of groups) {
+      const whole = this.wholeOf(group);
+      if (whole) return whole;
+    }
+    return undefined;
+  }
+
+  /** Marks one thing as hovered or selected, and nothing else. */
+  mark(state: 'hovered' | 'selected', id: string | undefined): void {
+    for (const { group } of this.figures.values()) group.classList.remove(state);
+    if (id) this.markMembers(state, id);
+  }
+
+  private markMembers(state: string, id: string): void {
+    const drawn = this.figures.get(id);
+    if (drawn?.figure.kind === 'group') for (const member of drawn.figure.members) this.markMembers(state, member);
+    else drawn?.group.classList.add(state);
   }
 
   fadeAll(): void {

@@ -123,7 +123,7 @@ export class ClaudeAssistant implements Assistant {
     return this.preparing;
   }
 
-  async ask(question: string, imageUrl?: string, imageSource: 'circled' | 'screen' = 'circled'): Promise<void> {
+  async ask(question: string, imageUrl?: string, imageSource: 'circled' | 'screen' = 'circled', about?: string): Promise<void> {
     if (this.active) throw new Error('Already working on a question.');
     const text = question.trim();
     if (!text || text.length > MAX_QUESTION_LENGTH) throw new Error(`A question must be 1 to ${MAX_QUESTION_LENGTH} characters.`);
@@ -145,7 +145,7 @@ export class ClaudeAssistant implements Assistant {
       }, this.limits.turnTimeoutMs);
       this.turnTimer.unref?.();
 
-      const content: unknown[] = [{ type: 'text', text: image && imageSource === 'screen' ? `${text}\n\n${SCREEN_NOTE}` : text }];
+      const content: unknown[] = [{ type: 'text', text: [text, about, image && imageSource === 'screen' ? SCREEN_NOTE : undefined].filter(Boolean).join('\n\n') }];
       if (image) content.push({ type: 'image', source: { type: 'base64', media_type: image[1], data: image[2] } });
       this.turn = ++this.sent;
       this.send({ type: 'user', message: { role: 'user', content } });

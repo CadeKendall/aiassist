@@ -21,6 +21,7 @@ It runs in the background with no window. Press **Ctrl+Alt+A**, type a question 
 - **Hold left Ctrl+Alt and drag** to circle part of the screen, then type your request in the box that opens. Only the circled area is sent to Claude, and Enter on its own asks for an explanation
 - **Hold Ctrl+Alt+V** and speak, then let go to send (press X while holding to discard). With the circle prompt box open, your speech becomes the request about that area. The first use downloads whisper.cpp and its 148 MB speech model, and speech is transcribed on this computer
 - **Ctrl+Alt+A** asks a question (Esc closes the box)
+- **Click any part** of a model or diagram to ask about just that piece. The lesson waits while the question box is open, and Enter on its own asks for more detail. Your screen is not sent with these questions
 - **Ctrl+Alt+R** replays the last lesson, or a built-in demo
 - **Saved lessons** in the tray menu replays earlier ones, even after a restart. The last 50 are kept on this computer in `%APPDATA%\aiassist-overlay\lessons`, without the pictures of your screen, and the same menu deletes them
 - **Ctrl+Alt+X** stops the current answer

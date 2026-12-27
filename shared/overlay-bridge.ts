@@ -1,4 +1,5 @@
 import type { LessonFigure, LessonLine, LessonPart, OverlayLesson } from './lesson';
+import type { PickedPart } from './about';
 import type { Rect } from './region';
 
 export type OverlayReport =
@@ -17,6 +18,12 @@ export interface OverlayBridge {
   /** While the note is being dragged, it keeps the mouse even if the pointer outruns it. */
   noteHeld(held: boolean): void;
   closeNote(): void;
+  /** You clicked part of the lesson, to ask about it. */
+  pickPart(part: PickedPart): void;
+  /** The question box about a clicked part has closed. */
+  onDeselect(listener: () => void): void;
+  /** The mouse has moved onto or off the note. */
+  onNoteHover(listener: (over: boolean) => void): void;
   onPlay(listener: (lesson: OverlayLesson) => void): void;
   onStreamTitle(listener: (title: string) => void): void;
   /** A lesson that arrives piece by piece while it is being written. */
@@ -35,7 +42,7 @@ export interface OverlayBridge {
 
 export interface AskOptions {
   placeholder: string;
-  /** Enter with nothing typed still sends, because the circled area is the question. */
+  /** Enter with nothing typed still sends, because what you circled or clicked is the question. */
   allowEmpty: boolean;
 }
 

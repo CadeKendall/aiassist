@@ -10,6 +10,13 @@ const bridge: OverlayBridge = {
   noteArea: area => ipcRenderer.send('overlay:note-area', area),
   noteHeld: held => ipcRenderer.send('overlay:note-held', held),
   closeNote: () => ipcRenderer.send('overlay:note-close'),
+  pickPart: part => ipcRenderer.send('overlay:part-picked', part),
+  onDeselect: listener => {
+    ipcRenderer.on('overlay:deselect', () => listener());
+  },
+  onNoteHover: listener => {
+    ipcRenderer.on('overlay:note-hover', (_event, over: boolean) => listener(over));
+  },
   onStreamTitle: listener => {
     ipcRenderer.on('overlay:stream-title', (_event, title: string) => listener(title));
   },

@@ -2,8 +2,10 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { demoLesson } from '../shared/demo-lesson';
+import { aboutNote, readPick, type PickedPart } from '../shared/about';
 import { contains } from '../shared/note';
 import { validateOverlayLesson, type OverlayLesson } from '../shared/lesson';
+import type { AskOptions } from '../shared/overlay-bridge';
 import type { StreamItem } from '../shared/lesson-stream';
 import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/region';
 import { cleanTranscript } from '../shared/wav';
@@ -42,6 +44,7 @@ const MAX_IMAGE_SIDE = 1568;
 const IMAGE_QUALITY = 85;
 const CIRCLE_PLACEHOLDER = 'What do you want to know about this?';
 const CIRCLE_QUESTION = 'Explain what I circled.';
+const PART_QUESTION = 'Explain this in more detail.';
 
 /** Lessons stay above a fullscreen app that comes to the front mid-lesson. */
 const KEEP_ON_TOP_MS = 1500;
@@ -63,7 +66,7 @@ const PREFERENCES = new Set(['OVERLAY_PROVIDER', 'OVERLAY_MODEL', 'OVERLAY_EFFOR
 const SEPARATE_COPY = Object.keys(process.env).some(name => name.startsWith('OVERLAY_') && !PREFERENCES.has(name));
 /** Reinstalls the keyboard hook shortly after starting, to prove that works. */
 const RESTART_HOOK_ON_START = process.env.OVERLAY_RESTART_HOOK === '1';
-/** "drag" or "close": acts on the note by itself shortly after it appears. */
+/** "drag", "close" or "click:x,y" (fractions of the note): acts on the note by itself shortly after it appears. */
 const NOTE_TEST = process.env.OVERLAY_NOTE_TEST;
 const NOTE_TEST_DELAY_MS = 2000;
 const NOTE_POLL_MS = 40;
@@ -102,6 +105,8 @@ let circleState: 'idle' | 'armed' | 'drawing' | 'capturing' = 'idle';
 let circleDisplay: Electron.Display | undefined;
 /** The picture waiting for you to type your request. */
 let pendingImage: string | undefined;
+/** The part of a lesson you clicked, waiting in the same way. */
+let pendingPart: PickedPart | undefined;
 let holdDetector: HoldDetector | undefined;
 let stopHook: (() => void) | undefined;
 let restartHook: (() => void) | undefined;
@@ -248,6 +253,7 @@ function createAskWindow(): BrowserWindow {
   // Focus has already gone where you clicked, so this must not go through closeAsk, which
   // would hand focus to the next window instead.
   window.on('blur', () => {
+    log('ask lost focus');
     window.hide();
     dismissAsk();
   });
@@ -410,7 +416,7 @@ async function finishTalking(wav: Uint8Array): Promise<void> {
 function beginCircle(): void {
   if (!drawWindow || circleState !== 'idle' || voiceState !== 'idle') return;
   // The box for an earlier circle is open, and you may be about to press V to speak into it.
-  if (pendingImage && askWindow?.isVisible()) return;
+  if ((pendingImage || pendingPart) && askWindow?.isVisible()) return;
   dismissAsk();
   clearHighlight();
   circleDisplay = displayUnderMouse();
@@ -485,9 +491,9 @@ async function captureScreen(): Promise<Buffer> {
   return jpeg;
 }
 
-/** The screen under your mouse, unless you turned this off or circled something instead. */
+/** The screen under your mouse, unless you turned this off, or circled or clicked something instead. */
 async function lookAtScreen(): Promise<string | undefined> {
-  if (!seeScreen || pendingImage) return undefined;
+  if (!seeScreen || pendingImage || pendingPart) return undefined;
   try {
     return dataUrl(SCREEN_FILE ? await readFile(SCREEN_FILE) : await captureScreen());
   } catch (error) {
@@ -516,7 +522,7 @@ async function finishCircle(bounds: Rect): Promise<void> {
   if ((circleState as string) !== 'capturing') return;
   circleState = 'idle';
   pendingImage = image;
-  openAsk({ x: display.bounds.x + bounds.x, y: display.bounds.y + bounds.y, width: bounds.width, height: bounds.height });
+  openAsk({ x: display.bounds.x + bounds.x, y: display.bounds.y + bounds.y, width: bounds.width, height: bounds.height }, { placeholder: CIRCLE_PLACEHOLDER, allowEmpty: true });
 }
 
 /** Hooks the keyboard to notice a held key, which Electron's shortcuts cannot report. */
@@ -586,6 +592,7 @@ async function startCircleKeys(): Promise<boolean> {
 let noteArea: Rect | null = null;
 let noteHeld = false;
 let noteClickable = false;
+let noteHovered = false;
 let notePoll: NodeJS.Timeout | undefined;
 
 /** Stands in for the real mouse in tests, which must never move it. */
@@ -602,6 +609,10 @@ function updateNoteClicks(): void {
   if (!overlay || overlay.isDestroyed()) return;
   const point = notePointer();
   const over = noteArea !== null && overlay.isVisible() && contains(noteArea, point.x, point.y);
+  if (over !== noteHovered) {
+    noteHovered = over;
+    overlay.webContents.send('overlay:note-hover', over);
+  }
   const clickable = noteHeld || over;
   if (clickable === noteClickable) return;
   noteClickable = clickable;
@@ -656,11 +667,16 @@ function setNoteArea(area: Rect | null): void {
 /** Drags or closes the note through the same steps as a real press, with the real mouse untouched. */
 function runNoteTest(): void {
   if (!noteArea) return;
-  const { x, y, width } = noteArea;
+  const { x, y, width, height } = noteArea;
   const at = (pointerX: number, pointerY: number) => {
     simulatedPointer = { x: pointerX, y: pointerY };
   };
-  if (NOTE_TEST === 'close') {
+  const spot = /^click:([\d.]+),([\d.]+)$/.exec(NOTE_TEST ?? '');
+  if (spot) {
+    at(Math.round(x + width * Number(spot[1])), Math.round(y + height * Number(spot[2])));
+    pressNote();
+    releaseNote();
+  } else if (NOTE_TEST === 'close') {
     at(x + width - 17, y + 16);
     pressNote();
     releaseNote();
@@ -775,23 +791,44 @@ function stopEverything(): void {
   clearHighlight();
 }
 
-function openAsk(circle?: Rect): void {
+/** You clicked part of the lesson: the box opens under the note, or turns to the new part if it is open. */
+function pickPart(value: unknown): void {
+  const part = readPick(value);
+  if (!part || !lessonPlaying || !noteArea || !overlay || pendingImage || circleState !== 'idle' || voiceState !== 'idle') {
+    // Otherwise the lesson would wait for a question that is not coming.
+    overlay?.webContents.send('overlay:deselect');
+    return;
+  }
+  pendingPart = part;
+  log(`picked: ${part.name}`);
+  const options = { placeholder: `Ask about “${part.name}”`, allowEmpty: true };
+  if (askWindow?.isVisible()) return askWindow.webContents.send('ask:open', options);
+  const { x, y } = overlay.getBounds();
+  openAsk({ ...noteArea, x: x + noteArea.x, y: y + noteArea.y }, options);
+}
+
+function openAsk(near?: Rect, options: AskOptions = { placeholder: 'Ask anything', allowEmpty: false }): void {
   if (!askWindow || askWindow.isDestroyed()) return;
   if (askWindow.isVisible()) return dismissAsk();
   applyCapturePolicy(askWindow);
   const box = { width: ASK_WIDTH, height: ASK_HEIGHT };
-  const bounds = circle ? { ...box, ...promptBoxPosition(circle, screen.getDisplayMatching(circle).workArea, box) } : askBounds();
+  const bounds = near ? { ...box, ...promptBoxPosition(near, screen.getDisplayMatching(near).workArea, box) } : askBounds();
   askWindow.setBounds(bounds);
   askWindow.show();
   askWindow.moveTop();
   askWindow.focus();
-  askWindow.webContents.send('ask:open', { placeholder: circle ? CIRCLE_PLACEHOLDER : 'Ask anything', allowEmpty: Boolean(circle) });
-  log(`ask opened; focused=${askWindow.isFocused()} circle=${Boolean(circle)}`);
+  askWindow.webContents.send('ask:open', options);
+  log(`ask opened; focused=${askWindow.isFocused()} near=${Boolean(near)}`);
 }
 
-/** Closes the box without asking, dropping any circled area with it. */
+/** Closes the box without asking, dropping any circled area or clicked part with it. */
 function dismissAsk(): void {
   closeAsk();
+  if (pendingPart) {
+    pendingPart = undefined;
+    overlay?.webContents.send('overlay:deselect');
+    log('part: dropped');
+  }
   if (!pendingImage) return;
   pendingImage = undefined;
   clearHighlight();
@@ -870,7 +907,9 @@ async function submitQuestion(typed: string, status = 'Thinking…', look?: Prom
   // Taken first: closing the box counts as dismissing it, which would throw the picture away.
   const circled = pendingImage;
   pendingImage = undefined;
-  const question = typed.trim() || (circled ? CIRCLE_QUESTION : '');
+  const part = pendingPart;
+  pendingPart = undefined;
+  const question = typed.trim() || (circled ? CIRCLE_QUESTION : part ? PART_QUESTION : '');
   closeAsk();
   stopLesson();
   if (assistant.busy) await assistant.cancel();
@@ -882,11 +921,11 @@ async function submitQuestion(typed: string, status = 'Thinking…', look?: Prom
     if (assistant?.busy && statusShowing) setStatus('Still working on it…');
   }, SLOW_ANSWER_MS);
   try {
-    const whole = circled ? undefined : await (look ?? lookAtScreen());
+    const whole = circled || part ? undefined : await (look ?? lookAtScreen());
     // Stopped or replaced while the picture was being taken.
     if (attempt !== questionAttempt) return;
-    log(`question: ${question}${circled ? ' (with circled area)' : whole ? ' (with screen)' : ''}`);
-    await assistant.ask(question, circled ?? whole, circled ? 'circled' : 'screen');
+    log(`question: ${question}${circled ? ' (with circled area)' : part ? ` (about ${part.name})` : whole ? ' (with screen)' : ''}`);
+    await assistant.ask(question, circled ?? whole, circled ? 'circled' : 'screen', part && aboutNote(part));
   } catch (error) {
     clearTimeout(slowTimer);
     clearHighlight();
@@ -1009,6 +1048,9 @@ function wireMessages(): void {
     if (!isFrom(event, overlay)) return;
     log('note closed');
     stopEverything();
+  });
+  ipcMain.on('overlay:part-picked', (event, part: unknown) => {
+    if (isFrom(event, overlay)) pickPart(part);
   });
   ipcMain.on('overlay:finished', event => {
     if (!isFrom(event, overlay)) return;
