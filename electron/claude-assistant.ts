@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { LessonStream, type StreamItem } from '../shared/lesson-stream';
-import { INSTRUCTIONS, SCREEN_NOTE, type Assistant, type AssistantCallbacks, type AssistantResult } from './lesson-assistant';
+import { composeMessage, INSTRUCTIONS, outcomeOf, type AnswerMode, type Assistant, type AssistantCallbacks, type AssistantResult } from './lesson-assistant';
 
 /** After this long the old conversation is over, and its screenshots only slow the next answer. */
 const LIMITS = { turnTimeoutMs: 180_000, idleResetMs: 30 * 60_000, maxQuestions: 40 };
@@ -81,6 +81,7 @@ const asError = (error: unknown) => (error instanceof Error ? error : new Error(
 export class ClaudeAssistant implements Assistant {
   private child?: ChildProcessWithoutNullStreams;
   private active = false;
+  private mode: AnswerMode = 'lesson';
   /** Questions sent this session, and results received. Claude answers them in order. */
   private sent = 0;
   private answered = 0;
@@ -123,13 +124,14 @@ export class ClaudeAssistant implements Assistant {
     return this.preparing;
   }
 
-  async ask(question: string, imageUrl?: string, imageSource: 'circled' | 'screen' = 'circled', about?: string): Promise<void> {
+  async ask(question: string, imageUrl?: string, imageSource: 'circled' | 'screen' = 'circled', about?: string, mode: AnswerMode = 'lesson'): Promise<void> {
     if (this.active) throw new Error('Already working on a question.');
     const text = question.trim();
     if (!text || text.length > MAX_QUESTION_LENGTH) throw new Error(`A question must be 1 to ${MAX_QUESTION_LENGTH} characters.`);
 
     const attempt = ++this.attempt;
     this.active = true;
+    this.mode = mode;
     clearTimeout(this.idleTimer);
     this.stream = new LessonStream();
     try {
@@ -145,7 +147,7 @@ export class ClaudeAssistant implements Assistant {
       }, this.limits.turnTimeoutMs);
       this.turnTimer.unref?.();
 
-      const content: unknown[] = [{ type: 'text', text: [text, about, image && imageSource === 'screen' ? SCREEN_NOTE : undefined].filter(Boolean).join('\n\n') }];
+      const content: unknown[] = [{ type: 'text', text: composeMessage(text, about, mode, Boolean(image) && imageSource === 'screen') }];
       if (image) content.push({ type: 'image', source: { type: 'base64', media_type: image[1], data: image[2] } });
       this.turn = ++this.sent;
       this.send({ type: 'user', message: { role: 'user', content } });
@@ -161,6 +163,10 @@ export class ClaudeAssistant implements Assistant {
     // Before the question is sent there is nothing to interrupt, and ask() notices on its own.
     if (this.turn !== 0) this.interrupt();
     this.finish({ outcome: 'cancelled' });
+  }
+
+  forget(): void {
+    if (!this.active && this.sent > 0) this.startFresh();
   }
 
   /** Ends the session. The next question starts a new one, with no memory of this one. */
@@ -244,10 +250,7 @@ export class ClaudeAssistant implements Assistant {
       return this.finish({ outcome: 'error', message: detail ? `Claude could not answer: ${detail.slice(0, 200)}` : 'Claude could not answer.' });
     }
     this.deliver(this.stream.end());
-    if (this.stream.lineCount > 0) return this.finish({ outcome: 'lesson' });
-    const text = this.stream.text;
-    if (text && !text.startsWith('{')) return this.finish({ outcome: 'text', text });
-    this.finish({ outcome: 'error', message: 'Claude finished without an answer.' });
+    this.finish(outcomeOf(this.stream, this.mode, 'Claude'));
   }
 
   private finish(result: AssistantResult): void {
@@ -255,7 +258,7 @@ export class ClaudeAssistant implements Assistant {
     this.active = false;
     this.turn = 0;
     clearTimeout(this.turnTimer);
-    const spoke = result.outcome === 'lesson' || (result.outcome === 'error' && this.stream.lineCount > 0);
+    const spoke = result.outcome === 'lesson' || (this.mode === 'lesson' && result.outcome === 'error' && this.stream.lineCount > 0);
     this.callbacks.onFinished(spoke ? { outcome: 'lesson', lesson: this.stream.lesson() } : result);
     if (this.active || !this.child) return;
     if (this.sent >= this.limits.maxQuestions) return this.startFresh();

@@ -1,3 +1,6 @@
+import type { SpeechClip } from '../shared/speech';
+import { playClip } from './clip';
+
 const ESTIMATED_CHARS_PER_SECOND = 15;
 const START_TIMEOUT_MS = 1500;
 
@@ -33,12 +36,26 @@ export class Narrator {
   private voice?: SpeechSynthesisVoice;
   private ready?: Promise<void>;
 
-  constructor(private muted: boolean) {}
+  /** Lines already being turned into sound, so the next one is ready when this one ends. */
+  private readonly clips = new Map<string, Promise<SpeechClip | null>>();
+  private stopClip?: () => void;
+
+  /** `makeSpeech` gives the better voice, or null to use the one Windows has. */
+  constructor(
+    private muted: boolean,
+    private readonly makeSpeech?: (text: string) => Promise<SpeechClip | null>,
+  ) {}
+
+  /** Starts on a line that will be needed soon. */
+  prefetch(text: string): void {
+    if (this.muted || !this.makeSpeech || this.clips.has(text)) return;
+    this.clips.set(text, this.makeSpeech(text).catch(() => null));
+  }
 
   /** Muting cuts off the current line. The lesson carries on as captions. */
   setMuted(muted: boolean): void {
     this.muted = muted;
-    if (muted) speechSynthesis.cancel();
+    if (muted) this.silence();
   }
 
   voiceName(): string {
@@ -55,6 +72,10 @@ export class Narrator {
 
   /** `onProgress` reports how many characters of the line have been reached. */
   async speak(text: string, onStart: () => void, onProgress: (chars: number) => void = () => {}): Promise<SpeechMode> {
+    this.prefetch(text);
+    const clip = await this.clips.get(text);
+    this.clips.delete(text);
+    if (clip && !this.muted) return this.speakClip(clip, text, onStart, onProgress);
     await this.prepare();
     if (this.muted || !this.voice) return this.speakSilently(text, onStart, onProgress);
     let shown = false;
@@ -69,7 +90,25 @@ export class Narrator {
   }
 
   stop(): void {
+    this.clips.clear();
+    this.silence();
+  }
+
+  private silence(): void {
+    this.stopClip?.();
+    this.stopClip = undefined;
     speechSynthesis.cancel();
+  }
+
+  private async speakClip(clip: SpeechClip, text: string, onStart: () => void, onProgress: (chars: number) => void): Promise<SpeechMode> {
+    const playing = playClip(clip);
+    this.stopClip = playing.stop;
+    onStart();
+    const startedAt = performance.now();
+    const timer = setInterval(() => onProgress(((performance.now() - startedAt) / 1000 / playing.seconds) * text.length), SPEECH_CLOCK_TICK_MS);
+    await playing.done;
+    clearInterval(timer);
+    return 'voice';
   }
 
   private async speakSilently(text: string, onStart: () => void, onProgress: (chars: number) => void): Promise<SpeechMode> {

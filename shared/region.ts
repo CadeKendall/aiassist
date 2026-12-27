@@ -31,17 +31,38 @@ export function cropRect(bounds: Rect, display: Size, scale: number): Rect {
   };
 }
 
-/** Puts the prompt box under the circle, or above it if there is no room, always on screen. */
-export function promptBoxPosition(circle: Rect, area: Rect, box: Size, gap = 16): { x: number; y: number } {
-  const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(value, high));
-  const below = circle.y + circle.height + gap;
-  const above = circle.y - gap - box.height;
-  const fitsBelow = below + box.height <= area.y + area.height;
-  const fitsAbove = above >= area.y;
-  const y = fitsBelow ? below : fitsAbove ? above : area.y + area.height - box.height - gap;
-  const x = circle.x + (circle.width - box.width) / 2;
+const PANEL_MARGIN = 24;
+const PANEL_TOP = 72;
+const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(value, high));
+
+/** Keeps the panel on screen, or at least its top if it is too tall. */
+export function clampPanel(panel: Rect, area: Rect): Rect {
   return {
-    x: Math.round(clamp(x, area.x, area.x + area.width - box.width)),
-    y: Math.round(clamp(y, area.y, area.y + area.height - box.height)),
+    ...panel,
+    x: Math.round(clamp(panel.x, area.x, area.x + area.width - panel.width)),
+    y: Math.round(clamp(panel.y, area.y, area.y + area.height - panel.height)),
   };
+}
+
+/** The right edge of the screen, where it covers the least of what you are working on. */
+export function defaultPanelPosition(area: Rect, size: Size, remembered?: { x: number; y: number }): { x: number; y: number } {
+  const { x, y } = remembered ?? { x: area.width - size.width - PANEL_MARGIN, y: PANEL_TOP };
+  const placed = clampPanel({ x: area.x + x, y: area.y + y, ...size }, area);
+  return { x: placed.x, y: placed.y };
+}
+
+/** Beside what you circled, on the side with the most room, so the panel can grow without covering it. */
+export function panelBeside(target: Rect, area: Rect, size: Size, gap = 16): { x: number; y: number } {
+  const right = area.x + area.width - (target.x + target.width);
+  const left = target.x - area.x;
+  const below = area.y + area.height - (target.y + target.height);
+  const above = target.y - area.y;
+  const placed = (x: number, y: number) => {
+    const at = clampPanel({ x, y, ...size }, area);
+    return { x: at.x, y: at.y };
+  };
+  if (Math.max(right, left) >= size.width + gap) return placed(right >= left ? target.x + target.width + gap : target.x - gap - size.width, target.y);
+  const x = target.x + (target.width - size.width) / 2;
+  if (Math.max(below, above) >= size.height + gap) return placed(x, below >= above ? target.y + target.height + gap : target.y - gap - size.height);
+  return defaultPanelPosition(area, size);
 }

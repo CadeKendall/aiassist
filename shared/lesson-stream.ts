@@ -12,11 +12,30 @@ const MAX_TITLE = 120;
 /** A ready-made picture finishes building within this many lines, as lessons run about five or six. */
 const STEP_LINES = 4;
 
+const MAX_ANSWER_BLOCKS = 10;
+const MAX_ANSWER_TEXT = 700;
+const MAX_CODE_TEXT = 4000;
+
+/** "read" lists the values the answer took from the screen, so a misread one can be spotted. */
+export interface AnswerBlock {
+  type: 'text' | 'code' | 'formula' | 'read';
+  text: string;
+}
+
+const ANSWER_FIELDS = [
+  ['answer', 'text', MAX_ANSWER_TEXT],
+  ['code', 'code', MAX_CODE_TEXT],
+  ['formula', 'formula', MAX_ANSWER_TEXT],
+  ['read', 'read', MAX_ANSWER_TEXT],
+] as const;
+
 export type StreamItem =
   | { kind: 'title'; title: string }
   | { kind: 'part'; part: LessonPart }
   | { kind: 'figure'; figure: LessonFigure }
   | { kind: 'line'; line: LessonLine }
+  /** A piece of a quick answer. The first piece of text is the answer itself. */
+  | { kind: 'answer'; block: AnswerBlock }
   /** Show these now, without waiting for the next line. */
   | { kind: 'reveal'; steps: LessonLine['steps'] }
   /** Something was skipped, and why. Only for the log. */
@@ -51,6 +70,13 @@ export class LessonStream {
   /** A ready-made 3D model, and the stage it is at. */
   private assembly?: Assembly;
   private stage?: string;
+
+  private readonly blocks: AnswerBlock[] = [];
+
+  /** Pieces of a quick answer so far. */
+  get answerCount(): number {
+    return this.blocks.length;
+  }
 
   get lineCount(): number {
     return this.lines.length;
@@ -96,6 +122,11 @@ export class LessonStream {
     if (typeof value !== 'object' || value === null) return [];
     const record = value as Record<string, unknown>;
     if (typeof record.say === 'string') return this.readLine(record);
+    for (const [field, type, limit] of ANSWER_FIELDS) {
+      const text = record[field];
+      if (typeof text === 'string') return this.readAnswer({ type, text: text.trim().slice(0, limit) });
+    }
+    if (this.blocks.length && Array.isArray(record.steps)) return this.readQuickSteps(record.steps);
     if ('part' in record) return this.withEarlyReveal(this.readPart(record.part));
     if ('figure' in record) return this.withEarlyReveal(this.readFigure(record.figure));
     if ('diagram' in record) return this.withEarlyReveal(this.readDiagram(record.diagram));
@@ -105,6 +136,31 @@ export class LessonStream {
       return this.title ? [{ kind: 'title', title: this.title }] : [];
     }
     return [];
+  }
+
+  private readAnswer(block: AnswerBlock): StreamItem[] {
+    if (!block.text || this.blocks.length >= MAX_ANSWER_BLOCKS) return [];
+    this.blocks.push(block);
+    return [{ kind: 'answer', block }];
+  }
+
+  /** Labels and motion for a quick answer's picture, which has no spoken lines to carry them. */
+  private readQuickSteps(written: unknown[]): StreamItem[] {
+    if (this.assembly) return [];
+    const steps = written.flatMap(step => {
+      if (!this.ids.has(String((step as { part?: unknown } | null)?.part))) return [];
+      return lineSchema.safeParse({ say: '-', steps: [step] }).data?.steps ?? [];
+    });
+    return steps.length ? [{ kind: 'reveal', steps: steps.slice(0, MAX_STEPS) }] : [];
+  }
+
+  /** A quick answer's picture has nothing to wait for, so all of it shows at once. */
+  private revealAll(items: StreamItem[]): StreamItem[] {
+    const steps: LessonLine['steps'] = [];
+    const reveal = this.revealer(steps);
+    for (const part of [...this.unrevealed.keys(), ...this.nodes, ...this.stepped, ...this.autoLinks.map(link => link.id)]) reveal(part);
+    if (this.assembly && !this.stage) steps.push(...this.enterStage(this.assembly.idle));
+    return steps.length ? [...items, { kind: 'reveal', steps }] : items;
   }
 
   private readPart(value: unknown): StreamItem[] {
@@ -195,6 +251,7 @@ export class LessonStream {
    * line, so a replay shows it at the same point.
    */
   private withEarlyReveal(items: StreamItem[]): StreamItem[] {
+    if (this.blocks.length) return this.revealAll(items);
     if (this.lines.length !== 1 || !items.some(item => item.kind === 'part' || item.kind === 'figure')) return items;
     const steps: LessonLine['steps'] = [];
     const reveal = this.revealer(steps);

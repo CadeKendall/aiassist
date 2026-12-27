@@ -33,7 +33,7 @@ const noteTitle = document.getElementById('note-title')!;
 const noteClose = document.getElementById('note-close')!;
 const stage = new Stage(document.getElementById('model') as HTMLCanvasElement, document.getElementById('labels')!);
 const board = new Board(document.getElementById('board') as unknown as SVGSVGElement);
-const narrator = new Narrator(bridge.muted);
+const narrator = new Narrator(bridge.muted, text => bridge.speech(text));
 const pointer = new Pointer(document.getElementById('pointer')!, id => stage.pointOf(id) ?? board.pointOf(id));
 const pointerTargets = new Map<string, PointerTarget>();
 
@@ -197,6 +197,7 @@ function begin(): number {
   queue = [];
   noMoreLines = false;
   narrator.stop();
+  bridge.stopSpeech();
   pointer.hide();
   mark('selected', undefined);
   said = [];
@@ -210,6 +211,8 @@ function begin(): number {
 
 async function perform(thisPlay: number): Promise<void> {
   const stale = () => thisPlay !== currentPlay;
+  // A replay has all its lines already, so each one is made while the last is spoken.
+  const prepareNext = () => queue[0] && narrator.prefetch(queue[0].say);
   let index = 0;
   const holdWhile = async (held: () => boolean) => {
     while (held() && !stale()) await wait(HOLD_CHECK_MS);
@@ -229,6 +232,7 @@ async function perform(thisPlay: number): Promise<void> {
       if (stale()) return;
       status.classList.remove('visible');
       showNote();
+      prepareNext();
       caption.textContent = line.say;
       said.push(line.say);
       caption.classList.add('visible');
@@ -296,6 +300,7 @@ function stop(): void {
   currentPlay += 1;
   nudge();
   narrator.stop();
+  bridge.stopSpeech();
   mark('selected', undefined);
   mark('hovered', undefined);
   cancelAnimationFrame(frameRequest);
@@ -338,6 +343,7 @@ bridge.onStreamFigure(figure => {
   showNote();
 });
 bridge.onStreamLine(line => {
+  narrator.prefetch(line.say);
   queue.push(line);
   nudge();
 });

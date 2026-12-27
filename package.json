@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "An on-screen explainer: ask by voice, typing or circling, and a narrated 3D or 2D lesson plays over the desktop",
+  "description": "AI at your fingertips on Windows: a small panel that answers in a sentence or two, with a picture when it helps and a narrated lesson if you want one",
   "main": "dist-electron/overlay-main.cjs",
   "scripts": {
     "postinstall": "install-electron",
@@ -15,7 +15,9 @@
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
+    "@huggingface/transformers": "3.8.1",
     "katex": "0.19.3",
+    "kokoro-js": "1.2.1",
     "three": "0.187.0",
     "uiohook-napi": "1.5.5",
     "zod": "4.6.7"
@@ -28,5 +30,9 @@
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vite": "8.4.6"
+  },
+  "overrides": {
+    "sharp": "0.35.6",
+    "tar": "8.2.2"
   }
 }

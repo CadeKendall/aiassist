@@ -47,6 +47,8 @@ const bridge: OverlayBridge = {
   onMuted: listener => {
     ipcRenderer.on('overlay:muted', (_event, muted: boolean) => listener(muted));
   },
+  speech: text => ipcRenderer.invoke('overlay:speech', text),
+  stopSpeech: () => ipcRenderer.send('overlay:stop-speech'),
   onStop: listener => {
     ipcRenderer.on('overlay:stop', () => listener());
   },

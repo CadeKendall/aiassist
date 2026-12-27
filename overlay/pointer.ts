@@ -9,7 +9,7 @@ const DAMPING = 2 * Math.sqrt(STIFFNESS);
 const MAX_STEP_SECONDS = 0.05;
 const PING_CLASS = 'ping';
 
-/** The drawn arrow that shows what is being talked about. It never moves the real mouse. */
+/** A ring that marks what is being talked about. It never moves the real mouse. */
 export class Pointer {
   private targetId?: string;
   private position: ScreenPoint = { x: 0, y: 0 };
@@ -25,8 +25,8 @@ export class Pointer {
     const point = this.locate(id);
     if (!point) return;
     if (!this.element.classList.contains('visible')) {
-      // Enters from just below what it is about to point at, rather than flying across.
-      this.position = { x: point.x + 40, y: point.y + 60 };
+      // Starts where it is needed, rather than flying across.
+      this.position = { x: point.x, y: point.y };
       this.velocity = { x: 0, y: 0 };
       this.element.classList.add('visible');
     }

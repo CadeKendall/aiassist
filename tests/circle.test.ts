@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HoldDetector } from '../electron/hold-detector';
-import { cropRect, isCircle, promptBoxPosition } from '../shared/region';
+import { cropRect, isCircle, clampPanel, defaultPanelPosition, panelBeside } from '../shared/region';
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -85,11 +85,27 @@ test('the crop converts to image pixels and stays inside the screenshot', () => 
   assert.equal(corner.y + corner.height, 1080);
 });
 
-test('the prompt box goes below, then above, and is never off screen', () => {
-  const area = { x: 0, y: 0, width: 1536, height: 824 };
-  const box = { width: 640, height: 64 };
-  assert.deepEqual(promptBoxPosition({ x: 500, y: 100, width: 100, height: 100 }, area, box), { x: 230, y: 216 });
-  assert.deepEqual(promptBoxPosition({ x: 500, y: 700, width: 100, height: 100 }, area, box), { x: 230, y: 620 });
-  assert.deepEqual(promptBoxPosition({ x: 0, y: 0, width: 1536, height: 824 }, area, box), { x: 448, y: 744 });
-  assert.equal(promptBoxPosition({ x: 1500, y: 100, width: 30, height: 30 }, area, box).x, 896);
+const area = { x: 0, y: 0, width: 1536, height: 824 };
+const size = { width: 440, height: 340 };
+const overlaps = (a: { x: number; y: number }, b: { x: number; y: number; width: number; height: number }) =>
+  a.x < b.x + b.width && a.x + size.width > b.x && a.y < b.y + b.height && a.y + size.height > b.y;
+
+test('the panel opens beside what you circled, on the roomier side, without covering it', () => {
+  assert.deepEqual(panelBeside({ x: 100, y: 100, width: 300, height: 100 }, area, size), { x: 416, y: 100 });
+  assert.deepEqual(panelBeside({ x: 1100, y: 700, width: 300, height: 100 }, area, size), { x: 644, y: 484 });
+  for (const target of [{ x: 300, y: 40, width: 1000, height: 120 }, { x: 300, y: 600, width: 1000, height: 200 }]) {
+    assert.equal(overlaps(panelBeside(target, area, size), target), false);
+  }
+});
+
+test('circling the whole screen still leaves the panel on screen', () => {
+  assert.deepEqual(panelBeside(area, area, size), { x: 1072, y: 72 });
+});
+
+test('the panel comes back where you left it, and never off screen', () => {
+  const second = { ...area, x: 1536, y: -200 };
+  assert.deepEqual(defaultPanelPosition(second, size), { x: 1536 + 1072, y: -128 });
+  assert.deepEqual(defaultPanelPosition(second, size, { x: 20, y: 30 }), { x: 1556, y: -170 });
+  assert.deepEqual(defaultPanelPosition(area, size, { x: 5000, y: 5000 }), { x: 1096, y: 484 });
+  assert.equal(clampPanel({ x: 1072, y: 500, width: 440, height: 600 }, area).y, 224);
 });

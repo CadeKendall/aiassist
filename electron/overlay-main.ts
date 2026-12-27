@@ -1,25 +1,27 @@
-﻿import { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, screen, session, Tray, type IpcMainEvent } from 'electron';
+﻿import { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, screen, session, Tray, utilityProcess, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { demoLesson } from '../shared/demo-lesson';
 import { aboutNote, readPick, type PickedPart } from '../shared/about';
 import { contains } from '../shared/note';
 import { validateOverlayLesson, type OverlayLesson } from '../shared/lesson';
-import type { AskOptions } from '../shared/overlay-bridge';
+import type { AskLook, AskOptions, AskResult } from '../shared/overlay-bridge';
 import type { StreamItem } from '../shared/lesson-stream';
-import { cropRect, isCircle, promptBoxPosition, type Rect } from '../shared/region';
+import { clampPanel, cropRect, defaultPanelPosition, isCircle, panelBeside, type Rect } from '../shared/region';
 import { cleanTranscript } from '../shared/wav';
 import { HoldDetector } from './hold-detector';
 import { HookWatchdog } from './hook-watchdog';
 import { LessonHistory } from './history';
 import { loadSettings, saveSettings } from './settings';
+import { Speaker } from './speaker';
 import { WhisperEngine } from './whisper';
-import { LessonAssistant, type Assistant, type AssistantCallbacks, type AssistantResult } from './lesson-assistant';
+import { LessonAssistant, type AnswerMode, type Assistant, type AssistantCallbacks, type AssistantResult } from './lesson-assistant';
 import { ClaudeAssistant } from './claude-assistant';
 
 /** Claude Code unless Codex is asked for by name. */
 const PROVIDER = process.env.OVERLAY_PROVIDER === 'codex' ? 'codex' : 'claude';
 
+const OPEN_SHORTCUT = 'Alt+Space';
 const ASK_SHORTCUT = 'CommandOrControl+Alt+A';
 const REPLAY_SHORTCUT = 'CommandOrControl+Alt+R';
 const TALK_SHORTCUT = 'CommandOrControl+Alt+V';
@@ -28,9 +30,20 @@ const SCREEN_SHORTCUT = 'CommandOrControl+Alt+S';
 const STOP_SHORTCUT = 'CommandOrControl+Alt+X';
 const QUIT_SHORTCUT = 'CommandOrControl+Alt+Q';
 
-const ASK_WIDTH = 640;
-const ASK_HEIGHT = 64;
-const ASK_BOTTOM_GAP = 110;
+const PANEL_WIDTH = 440;
+/** While its picture is enlarged. */
+const LARGE_PANEL_WIDTH = 760;
+const MAX_LARGE_HEIGHT = 820;
+/** Just the question bar. The page asks for more as the answer grows. */
+const BAR_HEIGHT = 56;
+/** What to leave room for when placing the panel, as it will grow to about this. */
+const TYPICAL_PANEL_HEIGHT = 340;
+const MAX_PANEL_HEIGHT = 640;
+const MAX_PANEL_FRACTION = 0.75;
+/** After this long, opening the panel starts afresh instead of showing the last conversation. */
+const THREAD_MS = 10 * 60_000;
+/** Time for Windows to take our windows out of the picture before it is taken. */
+const HIDE_FOR_CAPTURE_MS = 60;
 
 /** How many saved lessons the tray menu lists. */
 const MENU_LESSONS = 15;
@@ -72,10 +85,16 @@ const NOTE_TEST_DELAY_MS = 2000;
 const NOTE_POLL_MS = 40;
 let noteTestRan = false;
 const SHOW_IN_CAPTURE = process.env.OVERLAY_SHOW_IN_CAPTURE === '1';
+/** Opens the panel at startup, with nothing asked. */
+const OPEN_ON_START = process.env.OVERLAY_OPEN === '1';
+/** "light" or "dark", instead of following Windows. */
+const THEME = process.env.OVERLAY_THEME;
 const FORCE_MUTED = process.env.OVERLAY_MUTED === '1';
 const LOG_REPORTS = process.env.OVERLAY_LOG === '1';
 const PLAY_DEMO_ON_START = process.env.OVERLAY_DEMO === '1';
 const QUESTION_ON_START = process.env.OVERLAY_QUESTION;
+/** Asks the starting question as a full lesson. */
+const LESSON_ON_START = process.env.OVERLAY_LESSON === '1';
 const SAVE_CIRCLE_TO = process.env.OVERLAY_SAVE_CIRCLE;
 /** Saves the recording here and stops, without running speech recognition. */
 const SAVE_VOICE_TO = process.env.OVERLAY_SAVE_VOICE;
@@ -107,6 +126,25 @@ let circleDisplay: Electron.Display | undefined;
 let pendingImage: string | undefined;
 /** The part of a lesson you clicked, waiting in the same way. */
 let pendingPart: PickedPart | undefined;
+/** The lesson is paused on a part you clicked, until the panel closes. */
+let lessonWaiting = false;
+/** The screen as it was when the panel opened: exactly what will be sent, and what the thumbnail shows. */
+let pendingLook: Promise<string | undefined> | undefined;
+/** The last question as it was sent, for trying again or turning into a lesson. */
+let lastAsk: { question: string; image?: string; source: 'circled' | 'screen'; about?: string } | undefined;
+let askMode: AnswerMode = 'quick';
+/** The panel is showing a conversation, so clicking elsewhere must not close it. */
+let conversation = false;
+let lastAnswerAt = 0;
+let hasDraft = false;
+/** You clicked elsewhere and may have changed what is on screen. */
+let panelLeft = false;
+let expanding = false;
+let altSpace = true;
+let hideFromCapture = false;
+let capturing = 0;
+let panelSpot: { x: number; y: number } | undefined;
+let speaker: Speaker | undefined;
 let holdDetector: HoldDetector | undefined;
 let stopHook: (() => void) | undefined;
 let restartHook: (() => void) | undefined;
@@ -144,6 +182,8 @@ let askShortcutTaken = false;
 
 // Speech with no click or key press in the page would otherwise be blocked.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+// A muted test makes no sound at all, whichever voice it uses.
+if (FORCE_MUTED) app.commandLine.appendSwitch('mute-audio');
 const REAL_DATA = path.join(app.getPath('appData'), 'aiassist-overlay');
 app.setPath('userData', SEPARATE_COPY ? `${REAL_DATA}-test` : REAL_DATA);
 // Also the name of its entry in the Windows startup list.
@@ -158,25 +198,21 @@ const displayUnderMouse = () => screen.getDisplayNearestPoint(screen.getCursorSc
 /** The work area, not the full display, so the taskbar stays visible and usable. */
 const overlayBounds = () => displayUnderMouse().workArea;
 
-function askBounds() {
-  const area = overlayBounds();
-  return {
-    x: Math.round(area.x + (area.width - ASK_WIDTH) / 2),
-    y: area.y + area.height - ASK_HEIGHT - ASK_BOTTOM_GAP,
-    width: ASK_WIDTH,
-    height: ASK_HEIGHT,
-  };
-}
-
 /**
- * Keeps the overlay out of screenshots, including our own screen awareness later.
- * Click-through makes the window layered, and a layered window silently rejects
- * capture exclusion until its opacity has been set. isContentProtected() still
- * reports true when that happens, so check with scripts/check-overlay.ps1 instead.
+ * Our own windows are always kept out of the pictures we take. Anyone else's screenshots and
+ * screen sharing show them, unless you choose otherwise in the tray menu.
+ * Click-through makes a window layered, and a layered window silently rejects capture
+ * exclusion until its opacity has been set. isContentProtected() still reports true when
+ * that happens, so check with scripts/check-overlay.ps1 instead.
  */
 function applyCapturePolicy(window: BrowserWindow): void {
-  window.setOpacity(1);
-  window.setContentProtection(!SHOW_IN_CAPTURE);
+  // The panel is never click-through, and layering it could cost it the glass.
+  if (window !== askWindow) window.setOpacity(1);
+  window.setContentProtection((hideFromCapture || capturing > 0) && !SHOW_IN_CAPTURE);
+}
+
+function applyCapturePolicies(): void {
+  for (const window of [overlay, askWindow, drawWindow]) if (window && !window.isDestroyed()) applyCapturePolicy(window);
 }
 
 const lockDown = (window: BrowserWindow) => {
@@ -224,17 +260,19 @@ function createOverlay(): BrowserWindow {
 /** The one part you interact with, so it is its own small window that can take focus. */
 function createAskWindow(): BrowserWindow {
   const window = new BrowserWindow({
-    ...askBounds(),
+    width: PANEL_WIDTH,
+    height: BAR_HEIGHT,
     show: false,
     type: 'toolbar',
     frame: false,
-    transparent: true,
+    // Windows only draws its glass, rounded corners and shadow for a window that is not transparent.
+    transparent: false,
+    backgroundMaterial: 'acrylic',
     backgroundColor: '#00000000',
-    hasShadow: false,
-    thickFrame: false,
+    roundedCorners: true,
+    thickFrame: true,
+    hasShadow: true,
     resizable: false,
-    movable: false,
-    minimizable: false,
     maximizable: false,
     fullscreenable: false,
     skipTaskbar: true,
@@ -248,14 +286,26 @@ function createAskWindow(): BrowserWindow {
   });
   // One level above the overlay.
   window.setAlwaysOnTop(true, 'screen-saver', 1);
-  applyCapturePolicy(window);
+  window.setContentProtection(hideFromCapture && !SHOW_IN_CAPTURE);
   lockDown(window);
-  // Focus has already gone where you clicked, so this must not go through closeAsk, which
-  // would hand focus to the next window instead.
   window.on('blur', () => {
-    log('ask lost focus');
-    window.hide();
+    panelLeft = true;
+    // Closing it by clicking elsewhere is only right when there is nothing in it to lose.
+    if (!window.isVisible() || conversation || hasDraft || pendingImage || pendingPart) return;
+    log('ask lost focus while empty');
     dismissAsk();
+  });
+  window.on('focus', () => {
+    if (!panelLeft) return;
+    panelLeft = false;
+    if (window.isVisible() && !pendingImage && !pendingPart) startLook();
+  });
+  // Only after a drag, not when the app moves it.
+  window.on('moved', () => {
+    const { x, y } = window.getBounds();
+    const area = screen.getDisplayMatching(window.getBounds()).workArea;
+    panelSpot = { x: x - area.x, y: y - area.y };
+    storeSettings();
   });
   return window;
 }
@@ -316,10 +366,10 @@ function beginTalking(): void {
   if (voiceState !== 'idle' || !voiceWindow) return;
   voiceState = 'requested';
   voiceAttempt += 1;
-  questionAttempt += 1;
   cancelCircle();
   // Otherwise the microphone would hear the lesson, and this replaces the question anyway.
-  void assistant?.cancel();
+  stopAnswer();
+  speaker?.cancel();
   clearTimeout(slowTimer);
   setStatus(null);
   stopLesson();
@@ -410,14 +460,16 @@ async function finishTalking(wav: Uint8Array): Promise<void> {
     setStatus("I didn't catch that. Try again?", STATUS_MS);
     return;
   }
-  void submitQuestion(text, `“${text.slice(0, 200)}”`, screenLook);
+  setStatus(null);
+  if (!pendingImage && !pendingPart) pendingLook = screenLook;
+  openPanel({ quiet: true });
+  void submitQuestion(text);
 }
 
 function beginCircle(): void {
   if (!drawWindow || circleState !== 'idle' || voiceState !== 'idle') return;
   // The box for an earlier circle is open, and you may be about to press V to speak into it.
   if ((pendingImage || pendingPart) && askWindow?.isVisible()) return;
-  dismissAsk();
   clearHighlight();
   circleDisplay = displayUnderMouse();
   drawWindow.setBounds(circleDisplay.bounds);
@@ -451,13 +503,22 @@ function clearAnsweredHighlight(): void {
   if (circleState === 'idle' && !pendingImage) clearHighlight();
 }
 
-/** Our own windows are excluded from capture, so they never appear in this. */
+/** Our own windows are kept out of it. */
 async function photographDisplay(display: Electron.Display): Promise<Electron.NativeImage> {
   const scale = display.scaleFactor;
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) },
-  });
+  capturing += 1;
+  applyCapturePolicies();
+  let sources: Electron.DesktopCapturerSource[];
+  try {
+    await new Promise(resolve => setTimeout(resolve, HIDE_FOR_CAPTURE_MS));
+    sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) },
+    });
+  } finally {
+    capturing -= 1;
+    applyCapturePolicies();
+  }
   const source = sources.find(entry => entry.display_id === String(display.id)) ?? sources[0];
   if (!source || source.thumbnail.isEmpty()) throw new Error('Could not capture the screen.');
   return source.thumbnail;
@@ -503,6 +564,31 @@ async function lookAtScreen(): Promise<string | undefined> {
   }
 }
 
+function showLook(look: AskLook | null): void {
+  askWindow?.webContents.send('ask:look', look);
+}
+
+/** Photographs the screen for the next question, and shows you the picture. */
+function startLook(): void {
+  const look = lookAtScreen();
+  pendingLook = look;
+  void look.then(url => {
+    // A newer picture, or none, may have taken its place.
+    if (pendingLook === look) showLook(url ? { label: 'Screen', url } : null);
+  });
+}
+
+/** The next question goes without a picture. */
+function dropLook(): void {
+  pendingLook = undefined;
+  if (pendingImage) {
+    pendingImage = undefined;
+    clearHighlight();
+    log('circle: dropped');
+  }
+  showLook(null);
+}
+
 async function finishCircle(bounds: Rect): Promise<void> {
   const display = circleDisplay;
   if (circleState !== 'drawing' || !display || !drawWindow) return;
@@ -522,7 +608,9 @@ async function finishCircle(bounds: Rect): Promise<void> {
   if ((circleState as string) !== 'capturing') return;
   circleState = 'idle';
   pendingImage = image;
-  openAsk({ x: display.bounds.x + bounds.x, y: display.bounds.y + bounds.y, width: bounds.width, height: bounds.height }, { placeholder: CIRCLE_PLACEHOLDER, allowEmpty: true });
+  pendingLook = undefined;
+  openPanel({ near: { x: display.bounds.x + bounds.x, y: display.bounds.y + bounds.y, width: bounds.width, height: bounds.height }, placeholder: CIRCLE_PLACEHOLDER });
+  showLook({ label: 'Selection', url: image });
 }
 
 /** Hooks the keyboard to notice a held key, which Electron's shortcuts cannot report. */
@@ -723,7 +811,8 @@ function setStatus(text: string | null, hideAfterMs?: number): void {
 function play(lesson: OverlayLesson): void {
   if (!rendererReady) return;
   // A replay replaces anything still being written.
-  void assistant?.cancel();
+  stopAnswer();
+  dismissAsk();
   streamOpen = false;
   lastLesson = lesson;
   clearTimeout(statusTimer);
@@ -735,6 +824,18 @@ function play(lesson: OverlayLesson): void {
 
 function receiveItem(item: StreamItem): void {
   if (item.kind === 'problem') return log(`rejected: ${item.message}`);
+  if (askMode === 'quick') {
+    if (item.kind === 'answer' && !spokenFirstLine) {
+      spokenFirstLine = true;
+      clearAnsweredHighlight();
+      log(`first answer after ${Date.now() - questionStartedAt} ms`);
+    }
+    log(`answer: ${item.kind === 'answer' ? `${item.block.type}: ${item.block.text}` : item.kind}`);
+    askWindow?.webContents.send('ask:item', questionAttempt, item);
+    return;
+  }
+  // A lesson has no use for quick-answer pieces.
+  if (item.kind === 'answer') return;
   if (item.kind === 'title') {
     overlay?.webContents.send('overlay:stream-title', item.title);
     return log(`lesson title: ${item.title}`);
@@ -766,6 +867,8 @@ function receiveItem(item: StreamItem): void {
   log(`says: ${item.line.say}`);
   if (spokenFirstLine) return;
   spokenFirstLine = true;
+  // The lesson takes over from the panel, which keeps the answer for when you open it again.
+  if (expanding) dismissAsk();
   clearAnsweredHighlight();
   log(`first line after ${Date.now() - questionStartedAt} ms`);
 }
@@ -780,8 +883,7 @@ function stopLesson(): void {
 
 /** Ends whatever is on screen, and any question still being answered. */
 function stopEverything(): void {
-  questionAttempt += 1;
-  void assistant?.cancel();
+  stopAnswer();
   clearTimeout(slowTimer);
   setStatus(null);
   stopLesson();
@@ -789,6 +891,15 @@ function stopEverything(): void {
   cancelTalking();
   dismissAsk();
   clearHighlight();
+}
+
+/** Ends the question being answered and leaves the panel open with whatever has arrived. */
+function stopAnswer(): void {
+  const stopped = questionAttempt;
+  questionAttempt += 1;
+  void assistant?.cancel();
+  if (askMode === 'quick' && askWindow) finishInPanel(stopped, { outcome: 'cancelled' });
+  setExpanding(false);
 }
 
 /** You clicked part of the lesson: the box opens under the note, or turns to the new part if it is open. */
@@ -800,51 +911,119 @@ function pickPart(value: unknown): void {
     return;
   }
   pendingPart = part;
+  lessonWaiting = true;
+  pendingLook = undefined;
+  showLook(null);
   log(`picked: ${part.name}`);
-  const options = { placeholder: `Ask about “${part.name}”`, allowEmpty: true };
-  if (askWindow?.isVisible()) return askWindow.webContents.send('ask:open', options);
   const { x, y } = overlay.getBounds();
-  openAsk({ ...noteArea, x: x + noteArea.x, y: y + noteArea.y }, options);
+  openPanel({ near: { ...noteArea, x: x + noteArea.x, y: y + noteArea.y }, placeholder: `Ask about “${part.name}”` });
 }
 
-function openAsk(near?: Rect, options: AskOptions = { placeholder: 'Ask anything', allowEmpty: false }): void {
+/** What the shortcut does: opens the panel, brings it back to the front, or closes it. */
+function toggleAsk(): void {
   if (!askWindow || askWindow.isDestroyed()) return;
-  if (askWindow.isVisible()) return dismissAsk();
-  applyCapturePolicy(askWindow);
-  const box = { width: ASK_WIDTH, height: ASK_HEIGHT };
-  const bounds = near ? { ...box, ...promptBoxPosition(near, screen.getDisplayMatching(near).workArea, box) } : askBounds();
-  askWindow.setBounds(bounds);
-  askWindow.show();
-  askWindow.moveTop();
-  askWindow.focus();
-  askWindow.webContents.send('ask:open', options);
-  log(`ask opened; focused=${askWindow.isFocused()} near=${Boolean(near)}`);
+  if (askWindow.isVisible() && askWindow.isFocused()) return dismissAsk();
+  openPanel();
 }
 
-/** Closes the box without asking, dropping any circled area or clicked part with it. */
+interface PanelOptions {
+  /** Something on screen the panel must not cover. */
+  near?: Rect;
+  placeholder?: string;
+  /** Shows it without taking the keyboard from the app you are in. */
+  quiet?: boolean;
+}
+
+function openPanel({ near, placeholder, quiet = false }: PanelOptions = {}): void {
+  if (!askWindow || askWindow.isDestroyed()) return;
+  const wasVisible = askWindow.isVisible();
+  const fresh = !wasVisible && conversation && !assistant?.busy && Date.now() - lastAnswerAt > THREAD_MS;
+  if (fresh) forgetThread();
+  const waiting = Boolean(pendingImage || pendingPart);
+  if (!wasVisible) {
+    applyCapturePolicy(askWindow);
+    const area = near ? screen.getDisplayMatching(near).workArea : overlayBounds();
+    const size = { width: PANEL_WIDTH, height: TYPICAL_PANEL_HEIGHT };
+    const spot = near ? panelBeside(near, area, size) : defaultPanelPosition(area, size, panelSpot);
+    const height = conversation && !fresh ? askWindow.getBounds().height : BAR_HEIGHT;
+    placePanel({ ...spot, width: PANEL_WIDTH, height });
+    panelLeft = quiet;
+    if (!waiting && !quiet) startLook();
+  }
+  if (quiet) askWindow.showInactive();
+  else {
+    askWindow.show();
+    askWindow.focus();
+  }
+  askWindow.moveTop();
+  const options: AskOptions = { placeholder, allowEmpty: waiting, fresh, quiet };
+  askWindow.webContents.send('ask:open', options);
+  log(`ask opened; focused=${askWindow.isFocused()} near=${Boolean(near)} fresh=${fresh}`);
+}
+
+function placePanel(bounds: Rect): void {
+  // Moving between screens with different scaling takes two tries to come out the right size.
+  askWindow?.setBounds(bounds);
+  askWindow?.setBounds(bounds);
+}
+
+/** The top edge stays put as the answer grows, unless that would run off the screen. */
+function growPanel(wanted: unknown, large: unknown): void {
+  if (!askWindow || typeof wanted !== 'number' || !Number.isFinite(wanted)) return;
+  const bounds = askWindow.getBounds();
+  const area = screen.getDisplayMatching(bounds).workArea;
+  const limit = Math.min(large === true ? MAX_LARGE_HEIGHT : MAX_PANEL_HEIGHT, Math.round(area.height * (large === true ? 0.95 : MAX_PANEL_FRACTION)));
+  const height = Math.max(BAR_HEIGHT, Math.min(Math.round(wanted), limit));
+  const width = large === true ? LARGE_PANEL_WIDTH : PANEL_WIDTH;
+  if (height === bounds.height && width === bounds.width) return;
+  // It widens toward the middle of the screen, so the edge it sits by stays put.
+  const onRight = bounds.x + bounds.width / 2 > area.x + area.width / 2;
+  askWindow.setBounds(clampPanel({ x: onRight ? bounds.x + bounds.width - width : bounds.x, y: bounds.y, width, height }, area));
+}
+
+function forgetThread(): void {
+  conversation = false;
+  lastAsk = undefined;
+  assistant?.forget();
+}
+
+/** Closes the panel without asking, dropping any circled area or clicked part with it. */
 function dismissAsk(): void {
   closeAsk();
-  if (pendingPart) {
-    pendingPart = undefined;
+  setExpanding(false);
+  pendingPart = undefined;
+  if (lessonWaiting) {
+    lessonWaiting = false;
     overlay?.webContents.send('overlay:deselect');
-    log('part: dropped');
+    log('part: released');
   }
-  if (!pendingImage) return;
-  pendingImage = undefined;
-  clearHighlight();
-  log('circle: dropped');
+  dropLook();
 }
 
 function closeAsk(): void {
   if (!askWindow?.isVisible()) return;
+  speaker?.cancel();
+  askWindow.webContents.send('ask:closed');
+  // Focus is already where you clicked, and taking part in it here would move it.
+  if (!askWindow.isFocused()) return askWindow.hide();
   // Hiding alone leaves the hidden window active, and your next keystrokes go nowhere.
   // Minimizing makes Windows activate the app you were in. A minimized window still sits
-  // on the desktop as a stub and hide() ignores it, so un-minimize it, unseen and without
-  // taking focus back, before hiding it.
-  askWindow.setOpacity(0);
+  // on the desktop as a stub and hide() ignores it, so un-minimize it, without taking
+  // focus back, before hiding it.
   askWindow.minimize();
   askWindow.showInactive();
   askWindow.hide();
+}
+
+function setExpanding(on: boolean): void {
+  if (expanding === on) return;
+  expanding = on;
+  askWindow?.webContents.send('ask:expanding', on);
+}
+
+function finishInPanel(id: number, result: AskResult): void {
+  lastAnswerAt = Date.now();
+  askWindow?.webContents.send('ask:done', id, result);
 }
 
 function rememberLesson(lesson: OverlayLesson): void {
@@ -882,6 +1061,8 @@ function finishQuestion(result: AssistantResult): void {
   log(`question finished after ${Date.now() - questionStartedAt} ms: ${result.outcome}${lines}`);
   // Whoever cancelled has already dealt with the screen, and may have started something new on it.
   if (result.outcome === 'cancelled') return;
+  if (askMode === 'quick') return finishInPanel(questionAttempt, result.outcome === 'lesson' ? { outcome: 'answer' } : result);
+  setExpanding(false);
   if (result.outcome === 'lesson') {
     if (result.lesson) rememberLesson(result.lesson);
     // The lesson plays out whatever has arrived, then ends itself.
@@ -901,41 +1082,109 @@ function finishQuestion(result: AssistantResult): void {
   }
 }
 
-async function submitQuestion(typed: string, status = 'Thinking…', look?: Promise<string | undefined>): Promise<void> {
+async function submitQuestion(typed: string, mode: AnswerMode = 'quick'): Promise<void> {
   if (!assistant) return;
   const attempt = ++questionAttempt;
-  // Taken first: closing the box counts as dismissing it, which would throw the picture away.
   const circled = pendingImage;
-  pendingImage = undefined;
   const part = pendingPart;
+  const look = pendingLook;
+  pendingImage = undefined;
   pendingPart = undefined;
+  pendingLook = undefined;
   const question = typed.trim() || (circled ? CIRCLE_QUESTION : part ? PART_QUESTION : '');
-  closeAsk();
-  stopLesson();
-  if (assistant.busy) await assistant.cancel();
+  if (!question) return;
+  beginAnswer(attempt, question, mode);
+  showLook(null);
+  // The lesson is still there to come back to when the question is about part of it.
+  if (!lessonWaiting) stopLesson();
+  else if (streamOpen) {
+    // Asking replaces whatever was still being written, so the lesson ends with what it has.
+    streamOpen = false;
+    overlay?.webContents.send('overlay:stream-end');
+  }
+  const image = circled ?? (await look);
+  // Stopped or replaced while the picture was being taken.
+  if (attempt !== questionAttempt) return;
+  await send(attempt, { question, image, source: circled ? 'circled' : 'screen', about: part && aboutNote(part) }, mode);
+}
 
+function beginAnswer(attempt: number, question: string, mode: AnswerMode): void {
+  askMode = mode;
+  spokenFirstLine = false;
   questionStartedAt = Date.now();
   clearTimeout(slowTimer);
-  setStatus(status);
-  slowTimer = setTimeout(() => {
-    if (assistant?.busy && statusShowing) setStatus('Still working on it…');
-  }, SLOW_ANSWER_MS);
-  try {
-    const whole = circled || part ? undefined : await (look ?? lookAtScreen());
-    // Stopped or replaced while the picture was being taken.
-    if (attempt !== questionAttempt) return;
-    log(`question: ${question}${circled ? ' (with circled area)' : part ? ` (about ${part.name})` : whole ? ' (with screen)' : ''}`);
-    await assistant.ask(question, circled ?? whole, circled ? 'circled' : 'screen', part && aboutNote(part));
-  } catch (error) {
-    clearTimeout(slowTimer);
-    clearHighlight();
-    setStatus(error instanceof Error ? error.message : String(error), STATUS_MS);
+  if (mode === 'lesson') {
+    if (!expanding) setStatus('Thinking…');
+    slowTimer = setTimeout(() => {
+      if (assistant?.busy && statusShowing) setStatus('Still working on it…');
+    }, SLOW_ANSWER_MS);
+    return;
   }
+  // Opened first, as opening is what clears away a conversation that is over.
+  if (!askWindow?.isVisible()) openPanel({ quiet: true });
+  conversation = true;
+  askWindow?.webContents.send('ask:question', attempt, question);
+}
+
+async function send(attempt: number, ask: NonNullable<typeof lastAsk>, mode: AnswerMode): Promise<void> {
+  if (!assistant) return;
+  if (assistant.busy) await assistant.cancel();
+  if (attempt !== questionAttempt) return;
+  if (mode === 'quick') lastAsk = ask;
+  log(`question (${mode}): ${ask.question}${ask.image ? ` (with ${ask.source === 'circled' ? 'circled area' : 'screen'})` : ''}${ask.about ? ` ${ask.about}` : ''}`);
+  try {
+    await assistant.ask(ask.question, ask.image, ask.source, ask.about, mode);
+  } catch (error) {
+    clearHighlight();
+    finishQuestion({ outcome: 'error', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+function retryQuestion(): void {
+  if (!lastAsk) return;
+  const attempt = ++questionAttempt;
+  beginAnswer(attempt, lastAsk.question, 'quick');
+  void send(attempt, lastAsk, 'quick');
+}
+
+/** Turns the short answer into a narrated lesson. The panel stays until its first line is ready. */
+function expandAnswer(answer: string): void {
+  if (!lastAsk || assistant?.busy) return setExpanding(false);
+  const attempt = ++questionAttempt;
+  expanding = true;
+  beginAnswer(attempt, lastAsk.question, 'lesson');
+  stopLesson();
+  const about = [lastAsk.about, `(Now give me the full lesson on this. The short answer was: ${answer.slice(0, 1200)})`].filter(Boolean).join(' ');
+  void send(attempt, { ...lastAsk, about }, 'lesson');
+}
+
+/** One sentence as sound for the panel, fetching the voice the first time. */
+async function speakForPanel(text: string): Promise<Awaited<ReturnType<Speaker['say']>>> {
+  if (!speaker) return null;
+  const notice = (message: string) => askWindow?.webContents.send('ask:notice', message);
+  try {
+    if (!speaker.installed) {
+      notice('Downloading the voice, just this once…');
+      await speaker.install(percent => notice(`Downloading the voice, just this once: ${percent}%`));
+      notice('');
+    }
+    // Closed during the download, so nobody is waiting to hear it.
+    if (!askWindow?.isVisible()) return null;
+    return await speaker.say(text);
+  } catch (error) {
+    console.error('Could not get the voice:', error);
+    notice('Could not download the better voice, so this is the Windows one.');
+    return null;
+  }
+}
+
+function storeSettings(): void {
+  saveSettings(settingsFile, { muted, seeScreen, altSpace, hidden: hideFromCapture, panel: panelSpot });
 }
 
 /** Saves a changed setting and says so. The caption area belongs to any lesson in progress. */
 function settingChanged(notice: string): void {
-  saveSettings(settingsFile, { muted, seeScreen });
+  storeSettings();
   tray?.setContextMenu(trayMenu());
   const idle = !lessonPlaying && !assistant?.busy && voiceState === 'idle';
   if (idle) setStatus(notice, MUTE_NOTICE_MS);
@@ -945,13 +1194,38 @@ function toggleMute(): void {
   muted = !muted;
   overlay?.webContents.send('overlay:muted', muted);
   log(`muted: ${muted}`);
-  settingChanged(muted ? 'Speech off. Captions only.' : 'Speech on.');
+  settingChanged(muted ? 'Lessons are now captions only.' : 'Lessons are now spoken.');
 }
 
 function toggleSeeScreen(): void {
   seeScreen = !seeScreen;
   log(`see screen: ${seeScreen}`);
+  if (askWindow?.isVisible() && !pendingImage && !pendingPart) {
+    if (seeScreen) startLook();
+    else dropLook();
+  }
   settingChanged(seeScreen ? 'Questions now include your screen.' : 'Screen off. Only circled areas are sent.');
+}
+
+/** False if another app already has it. */
+function applyAltSpace(): boolean {
+  globalShortcut.unregister(OPEN_SHORTCUT);
+  return !altSpace || registerShortcut(OPEN_SHORTCUT, toggleAsk);
+}
+
+const openKeys = () => (globalShortcut.isRegistered(OPEN_SHORTCUT) ? 'Alt+Space' : 'Ctrl+Alt+A');
+
+function toggleAltSpace(): void {
+  altSpace = !altSpace;
+  const worked = applyAltSpace();
+  tray?.setToolTip(`AI Assist: ${openKeys()} to ask`);
+  settingChanged(worked ? `Press ${openKeys()} to ask.` : 'Another app is using Alt+Space. Ctrl+Alt+A still works.');
+}
+
+function toggleHidden(): void {
+  hideFromCapture = !hideFromCapture;
+  applyCapturePolicies();
+  settingChanged(hideFromCapture ? 'Hidden from screenshots and screen sharing.' : 'Visible in screenshots and screen sharing.');
 }
 
 const loginItem = () => ({ path: process.execPath, args: [path.join(__dirname, 'overlay-main.cjs'), '--at-login'] });
@@ -969,12 +1243,14 @@ function toggleStartWithWindows(): void {
 
 function trayMenu(): Menu {
   return Menu.buildFromTemplate([
-    { label: 'Ask (Ctrl+Alt+A)', click: () => openAsk() },
+    { label: `Ask (${openKeys()})`, click: () => openPanel() },
     { label: 'Replay last lesson (Ctrl+Alt+R)', click: () => play(lastLesson) },
     { label: 'Saved lessons', submenu: lessonMenu() },
     { label: 'Stop (Ctrl+Alt+X)', click: stopEverything },
-    { label: 'Mute speech (Ctrl+Alt+M)', type: 'checkbox', checked: muted, click: toggleMute },
+    { label: 'Mute lessons (Ctrl+Alt+M)', type: 'checkbox', checked: muted, click: toggleMute },
     { label: 'Include my screen with questions (Ctrl+Alt+S)', type: 'checkbox', checked: seeScreen, click: toggleSeeScreen },
+    { label: 'Open with Alt+Space', type: 'checkbox', checked: altSpace, click: toggleAltSpace },
+    { label: 'Hide from screenshots and screen sharing', type: 'checkbox', checked: hideFromCapture, click: toggleHidden },
     { label: 'Start with Windows', type: 'checkbox', checked: startsWithWindows(), click: toggleStartWithWindows },
     { label: 'Quit (Ctrl+Alt+Q)', click: () => app.quit() },
   ]);
@@ -982,8 +1258,10 @@ function trayMenu(): Menu {
 
 /** A fullscreen app that comes to the front can cover a lesson, so this lifts it back up. */
 function keepOverlayOnTop(): void {
-  // The question box and the circling layer belong above the overlay.
-  if (overlay?.isVisible() && !askWindow?.isVisible() && !drawWindow?.isVisible()) overlay.moveTop();
+  // The circling layer belongs above everything, and the panel above the overlay.
+  if (drawWindow?.isVisible()) return;
+  if (overlay?.isVisible()) overlay.moveTop();
+  if (askWindow?.isVisible()) askWindow.moveTop();
 }
 
 function createTray(): Tray {
@@ -997,7 +1275,7 @@ function createTray(): Tray {
     }
   }
   const icon = new Tray(nativeImage.createFromBitmap(pixels, { width: size, height: size }));
-  icon.setToolTip('AI Assist: Ctrl+Alt+A to ask');
+  icon.setToolTip(`AI Assist: ${openKeys()} to ask`);
   icon.setContextMenu(trayMenu());
   return icon;
 }
@@ -1008,7 +1286,7 @@ function registerShortcut(accelerator: string, action: () => void): boolean {
   return registered;
 }
 
-const isFrom = (event: IpcMainEvent, window: BrowserWindow | undefined) =>
+const isFrom = (event: IpcMainEvent | IpcMainInvokeEvent, window: BrowserWindow | undefined) =>
   Boolean(window) && event.sender === window!.webContents && event.senderFrame === window!.webContents.mainFrame;
 
 function onOverlayReady(): void {
@@ -1026,10 +1304,13 @@ function onOverlayReady(): void {
     void readFile(VOICE_FILE_ON_START).then(wav => finishTalking(new Uint8Array(wav)));
   } else if (LESSON_FILE_ON_START) {
     void readFile(LESSON_FILE_ON_START, 'utf8').then(text => play(validateOverlayLesson(JSON.parse(text)))).catch(error => setStatus(String(error), STATUS_MS));
-  } else if (QUESTION_ON_START) void submitQuestion(QUESTION_ON_START);
+  } else if (QUESTION_ON_START) {
+    startLook();
+    void submitQuestion(QUESTION_ON_START, LESSON_ON_START ? 'lesson' : 'quick');
+  } else if (OPEN_ON_START) openPanel();
   else if (PLAY_DEMO_ON_START) play(validateOverlayLesson(demoLesson));
-  else if (askShortcutTaken) setStatus('Another app is using Ctrl+Alt+A. Right-click the tray dot to ask.', STATUS_MS);
-  else if (!STARTED_AT_LOGIN) setStatus('Press Ctrl+Alt+A to ask anything.', WELCOME_MS);
+  else if (askShortcutTaken) setStatus('Other apps are using Alt+Space and Ctrl+Alt+A. Right-click the tray dot to ask.', STATUS_MS);
+  else if (!STARTED_AT_LOGIN) setStatus(`Press ${openKeys()} to ask anything.`, WELCOME_MS);
 }
 
 function wireMessages(): void {
@@ -1067,6 +1348,35 @@ function wireMessages(): void {
   ipcMain.on('ask:dismiss', event => {
     if (isFrom(event, askWindow)) dismissAsk();
   });
+  const fromPanel = (channel: string, action: (value: unknown) => void) =>
+    ipcMain.on(channel, (event, value: unknown) => {
+      if (isFrom(event, askWindow)) action(value);
+    });
+  fromPanel('ask:stop', stopAnswer);
+  fromPanel('ask:retry', retryQuestion);
+  fromPanel('ask:expand', answer => typeof answer === 'string' && expandAnswer(answer));
+  fromPanel('ask:new', () => {
+    stopAnswer();
+    forgetThread();
+    if (!pendingLook && !pendingImage && !pendingPart) startLook();
+  });
+  fromPanel('ask:copy', text => typeof text === 'string' && clipboard.writeText(text));
+  fromPanel('ask:drop-look', dropLook);
+  fromPanel('ask:draft', draft => {
+    hasDraft = draft === true;
+  });
+  ipcMain.on('ask:size', (event, height: unknown, large: unknown) => {
+    if (isFrom(event, askWindow)) growPanel(height, large);
+  });
+  fromPanel('ask:stop-speech', () => speaker?.cancel());
+  ipcMain.handle('ask:speech', (event, text: unknown) => (isFrom(event, askWindow) && typeof text === 'string' ? speakForPanel(text.slice(0, 400)) : null));
+  ipcMain.handle('overlay:speech', (event, text: unknown) => {
+    if (!isFrom(event, overlay) || typeof text !== 'string' || muted || !speaker?.installed) return null;
+    return speaker.say(text.slice(0, 400));
+  });
+  ipcMain.on('overlay:stop-speech', event => {
+    if (isFrom(event, overlay)) speaker?.cancel();
+  });
   ipcMain.on('voice:listening', event => {
     if (!isFrom(event, voiceWindow) || voiceState !== 'requested') return;
     voiceState = 'listening';
@@ -1097,7 +1407,7 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   // Launching it again while it is running opens the question box.
-  app.on('second-instance', () => openAsk());
+  app.on('second-instance', () => openPanel());
 
   app.whenReady().then(async () => {
     // The hidden microphone page is the only thing allowed to ask for anything.
@@ -1108,10 +1418,13 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
     });
     session.defaultSession.setPermissionCheckHandler((contents, permission) => permission !== 'media' || isVoiceMic(contents, permission));
 
+    if (THEME === 'light' || THEME === 'dark') nativeTheme.themeSource = THEME;
     settingsFile = path.join(app.getPath('userData'), 'settings.json');
     const settings = loadSettings(settingsFile);
     muted = FORCE_MUTED || settings.muted;
-    seeScreen = settings.seeScreen;
+    ({ seeScreen, altSpace } = settings);
+    hideFromCapture = settings.hidden;
+    panelSpot = settings.panel;
     history = new LessonHistory(path.join(app.getPath('userData'), 'lessons'));
     lastLesson = history.lessons[0]?.lesson ?? demoLesson;
 
@@ -1122,6 +1435,10 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
     log(`provider ${PROVIDER}`);
 
     whisper = new WhisperEngine({ directory: path.join(REAL_DATA, 'whisper') });
+    speaker = new Speaker({
+      directory: path.join(REAL_DATA, 'voice', 'kokoro'),
+      start: directory => utilityProcess.fork(path.join(__dirname, 'speaker-worker.cjs'), [directory], { serviceName: 'AI Assist voice' }),
+    });
     assistant.warmUp();
     wireMessages();
     overlay = createOverlay();
@@ -1129,7 +1446,10 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
     drawWindow = createDrawWindow();
     voiceWindow = createVoiceWindow();
     tray = createTray();
-    askShortcutTaken = !registerShortcut(ASK_SHORTCUT, () => openAsk());
+    const altSpaceWorks = !SEPARATE_COPY && applyAltSpace() && altSpace;
+    askShortcutTaken = !registerShortcut(ASK_SHORTCUT, toggleAsk) && !altSpaceWorks;
+    tray.setToolTip(`AI Assist: ${openKeys()} to ask`);
+    tray.setContextMenu(trayMenu());
     // Letting go is only visible through the hook, so talking needs it as well.
     if (await startCircleKeys()) registerShortcut(TALK_SHORTCUT, onTalkShortcut);
     else setStatus('Circling and talking are unavailable: the keyboard hook could not start.', STATUS_MS);
@@ -1143,7 +1463,7 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
     });
     setInterval(keepOverlayOnTop, KEEP_ON_TOP_MS);
     powerMonitor.on('resume', () => {
-      if (overlay) applyCapturePolicy(overlay);
+      applyCapturePolicies();
       restartHook?.();
     });
     powerMonitor.on('unlock-screen', () => restartHook?.());
@@ -1169,6 +1489,7 @@ if (!SEPARATE_COPY && !app.requestSingleInstanceLock()) {
     globalShortcut.unregisterAll();
     tray?.destroy();
     assistant?.stop();
+    speaker?.stop();
     stopHook?.();
   });
   // Hiding the overlay between lessons must not end the app.

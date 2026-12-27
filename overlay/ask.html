@@ -4,15 +4,47 @@
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; object-src 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data:; connect-src 'none'; base-uri 'none'; object-src 'none'"
     />
     <title>AI Assist ask</title>
     <link rel="stylesheet" href="./ask.css" />
   </head>
   <body>
-    <form id="form">
-      <input id="question" type="text" maxlength="2000" placeholder="Ask anything" aria-label="Ask anything" spellcheck="false" autocomplete="off" />
-    </form>
+    <main id="panel">
+      <header id="bar" hidden>
+        <span id="bar-title">AI Assist</span>
+        <button id="new" class="icon" type="button" aria-label="New question" title="New question"></button>
+        <button id="close" class="icon" type="button" aria-label="Close" title="Close (Esc)"></button>
+      </header>
+      <div id="scroller" hidden>
+        <div id="thread">
+          <details id="earlier" hidden><summary id="earlier-count"></summary><div id="earlier-list"></div></details>
+          <p id="asked"></p>
+          <div id="answer" aria-live="polite"></div>
+          <div id="waiting" role="status" hidden><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span id="waiting-text">Thinking…</span></div>
+          <div id="picture" role="button" tabindex="0" aria-label="Enlarge the picture" title="Click to enlarge" hidden>
+            <div id="stage"><canvas id="model"></canvas><div id="labels"></div></div>
+            <svg id="board" aria-hidden="true"></svg>
+          </div>
+          <div id="problem" role="alert" hidden><span id="problem-text"></span><button id="retry" type="button">Try again</button></div>
+          <div id="actions" hidden>
+            <button id="copy" class="icon" type="button" aria-label="Copy answer" title="Copy answer"></button>
+            <button id="listen" class="icon" type="button" aria-label="Listen" title="Listen"></button>
+            <button id="expand" type="button"><span id="expand-text">Full lesson</span></button>
+          </div>
+        </div>
+      </div>
+      <div id="notice" role="status" hidden></div>
+      <div id="preview" hidden><img id="preview-image" alt="The picture that will be sent" /></div>
+      <form id="form">
+        <span id="look" hidden>
+          <button id="look-open" type="button" aria-expanded="false"><img id="look-image" alt="" /><span id="look-label"></span></button>
+          <button id="look-drop" type="button"></button>
+        </span>
+        <input id="question" type="text" maxlength="2000" placeholder="Ask anything" aria-label="Ask anything" spellcheck="false" autocomplete="off" />
+        <button id="send" type="submit" aria-label="Send" title="Send (Enter)"></button>
+      </form>
+    </main>
     <script type="module" src="./ask.ts"></script>
   </body>
 </html>
